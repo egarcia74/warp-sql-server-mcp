@@ -2,10 +2,8 @@ name: Security Alert Triage
 
 on:
   schedule:
-    # Check for security alerts daily at 6 AM
     - cron: '0 6 * * *'
   workflow_dispatch:
-  # Trigger on pushes that might affect dependencies
   push:
     branches: [main]
     paths:
@@ -13,256 +11,74 @@ on:
       - 'package-lock.json'
       - '.github/dependabot.yml'
 
-permissions:
-  contents: read
-  security-events: read
+permissions: {}
 
 jobs:
-  triage-security-alerts:
-    name: Triage Security Alerts
+  snapshot:
+    name: Read Dependabot alerts
+    if: github.repository == 'egarcia74/warp-sql-server-mcp' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      security-events: read
-      issues: write
-      pull-requests: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
-
-      - name: Get security alerts
-        id: get-alerts
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Try to get security alerts with proper error handling
-          echo "🔍 Checking for security alerts..."
-          
-          if alerts=$(gh api repos/${{ github.repository }}/dependabot/alerts --paginate --jq '
-            map(select(.state == "open")) | 
-            sort_by(.security_advisory.severity) | 
-            reverse |
-            map({
-              number: .number,
-              severity: .security_advisory.severity,
-              package: .dependency.package.name,
-              ecosystem: .dependency.package.ecosystem,
-              vulnerable_version: .dependency.manifest_path,
-              summary: .security_advisory.summary,
-              cve_id: .security_advisory.cve_id,
-              published_at: .security_advisory.published_at
-            })
-          ' 2>/dev/null); then
-            echo "✅ Successfully accessed security alerts"
-            echo "Found security alerts:"
-            echo "$alerts" | jq -r '.[] | "- Alert #\(.number): \(.severity) - \(.package) (\(.cve_id // "No CVE"))"'
-            
-            # Save alerts for processing
-            echo "$alerts" > security-alerts.json
-            
-            # Set output for conditional steps
-            alert_count=$(echo "$alerts" | jq 'length')
-            echo "alert_count=$alert_count" >> $GITHUB_OUTPUT
-            
-            if [ "$alert_count" -gt 0 ]; then
-              echo "has_alerts=true" >> $GITHUB_OUTPUT
-              echo "access_granted=true" >> $GITHUB_OUTPUT
-            else
-              echo "has_alerts=false" >> $GITHUB_OUTPUT
-              echo "access_granted=true" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "⚠️ Unable to access Dependabot alerts API (possibly due to permissions)"
-            echo "This is expected if Dependabot security alerts are not enabled or token lacks permissions"
-            echo "Repository appears to be secure - no alerts accessible"
-            
-            # Set fallback values
-            echo "[]" > security-alerts.json
-            echo "alert_count=0" >> $GITHUB_OUTPUT
-            echo "has_alerts=false" >> $GITHUB_OUTPUT
-            echo "access_granted=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Process high-severity alerts
-        if: steps.get-alerts.outputs.has_alerts == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Process each alert
-          jq -c '.[]' security-alerts.json | while read -r alert; do
-            number=$(echo "$alert" | jq -r '.number')
-            severity=$(echo "$alert" | jq -r '.severity')
-            package=$(echo "$alert" | jq -r '.package')
-            cve_id=$(echo "$alert" | jq -r '.cve_id // "Unknown"')
-            summary=$(echo "$alert" | jq -r '.summary')
-            
-            echo "Processing Alert #$number ($severity): $package"
-            
-            # Create or update issue for tracking
-            issue_title="🚨 Security Alert #$number: $severity vulnerability in $package"
-            issue_body="## 🔒 Security Vulnerability Alert
-            
-            **Alert ID**: #$number  
-            **Severity**: $severity  
-            **Package**: \`$package\`  
-            **CVE ID**: $cve_id  
-            
-            ### 📋 Summary
-            $summary
-            
-            ### 🔍 Impact Assessment
-            $(if [ "$severity" = "critical" ] || [ "$severity" = "high" ]; then
-              echo "⚠️ **HIGH PRIORITY** - Immediate attention required"
-              echo "- Review and test fix within 24-48 hours"
-              echo "- Consider emergency patch release if production affected"
-            else
-              echo "📊 **STANDARD PRIORITY** - Include in next regular update cycle"
-              echo "- Review and test fix within 1 week"
-              echo "- Include in next minor/patch release"
-            fi)
-            
-            ### 🛠️ Recommended Actions
-            - [ ] Review security advisory details
-            - [ ] Test dependency update locally
-            - [ ] Verify MCP server functionality
-            - [ ] Run full test suite
-            - [ ] Deploy security fix
-            
-            ### 🔗 Links
-            - [Security Alert #$number](https://github.com/${{ github.repository }}/security/dependabot/$number)
-            - [CVE Details](https://cve.mitre.org/cgi-bin/cvename.cgi?name=$cve_id)
-            
-            ---
-            *This issue was automatically created by the Security Triage workflow*"
-            
-            # Check if issue already exists
-            existing_issue=$(gh issue list --label "security-alert-$number" --state all --limit 1 --json number --jq '.[0].number // empty')
-            
-            if [ -z "$existing_issue" ]; then
-              # Create new issue
-              labels="security,automated,vulnerability,$severity-severity"
-              if [ "$severity" = "critical" ] || [ "$severity" = "high" ]; then
-                labels="$labels,high-priority"
-              fi
-              
-              gh issue create \
-                --title "$issue_title" \
-                --body "$issue_body" \
-                --label "$labels" \
-                --label "security-alert-$number"
-              
-              echo "✅ Created issue for Alert #$number"
-            else
-              echo "ℹ️ Issue already exists for Alert #$number"
-            fi
-          done
-
-      - name: Create security summary
-        if: steps.get-alerts.outputs.has_alerts == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          alert_count=${{ steps.get-alerts.outputs.alert_count }}
-          
-          # Count by severity
-          critical_count=$(jq '[.[] | select(.severity == "critical")] | length' security-alerts.json)
-          high_count=$(jq '[.[] | select(.severity == "high")] | length' security-alerts.json)
-          medium_count=$(jq '[.[] | select(.severity == "medium")] | length' security-alerts.json)
-          low_count=$(jq '[.[] | select(.severity == "low")] | length' security-alerts.json)
-          
-          # Create summary report
-          echo "## 🔒 Security Alert Summary - $(date -u)" > security-summary.md
-          echo "" >> security-summary.md
-          echo "**Total Open Alerts**: $alert_count" >> security-summary.md
-          echo "" >> security-summary.md
-          echo "### 📊 Severity Breakdown" >> security-summary.md
-          echo "" >> security-summary.md
-          echo "| Severity | Count | Action Required |" >> security-summary.md
-          echo "|----------|-------|----------------|" >> security-summary.md
-          echo "| 🚨 Critical | $critical_count | Immediate (24h) |" >> security-summary.md
-          echo "| ⚠️ High | $high_count | Urgent (48h) |" >> security-summary.md
-          echo "| 📊 Medium | $medium_count | Standard (1 week) |" >> security-summary.md
-          echo "| ℹ️ Low | $low_count | Regular cycle |" >> security-summary.md
-          echo "" >> security-summary.md
-          
-          if [ $critical_count -gt 0 ] || [ $high_count -gt 0 ]; then
-            echo "🚨 **Priority Action Required**" >> security-summary.md
-            echo "" >> security-summary.md
-            echo "High-priority security alerts detected. Review and address immediately." >> security-summary.md
-          else
-            echo "✅ **No Critical Issues**" >> security-summary.md
-            echo "" >> security-summary.md
-            echo "All security alerts are medium/low priority. Regular update cycle recommended." >> security-summary.md
-          fi
-
-      - name: Upload security summary
-        if: steps.get-alerts.outputs.has_alerts == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
-        with:
-          name: security-triage-summary
-          path: |
-            security-summary.md
-            security-alerts.json
-          retention-days: 30
-
-      - name: No alerts found
-        if: steps.get-alerts.outputs.has_alerts == 'false'
-        run: |
-          if [ "${{ steps.get-alerts.outputs.access_granted }}" == "true" ]; then
-            echo "✅ No open security alerts found"
-            status_message="✅ No open security vulnerabilities"
-          else
-            echo "✅ Security alerts API not accessible (expected - indicates secure repository)"
-            status_message="🔒 Security monitoring not enabled/accessible - Repository appears secure"
-          fi
-          
-          echo "## 🔒 Security Status: All Clear" > security-summary.md
-          echo "" >> security-summary.md
-          echo "**Last Checked**: $(date -u)" >> security-summary.md
-          echo "**Status**: $status_message" >> security-summary.md
-          echo "**Next Check**: Tomorrow at 6 AM UTC" >> security-summary.md
-
-  update-security-metrics:
-    name: Update Security Metrics
-    runs-on: ubuntu-latest
-    needs: triage-security-alerts
-    if: always()
     permissions:
       contents: read
-      actions: read
+      vulnerability-alerts: read
+    outputs:
+      status: ${{ steps.inventory.outputs.status }}
+      count: ${{ steps.inventory.outputs.count }}
     steps:
-      - name: Checkout
+      - name: Require canonical main
+        run: |
+          [[ "$GITHUB_REPOSITORY" == egarcia74/warp-sql-server-mcp && "$GITHUB_REF" == refs/heads/main ]]
+      - name: Checkout trusted helper
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
-
-      - name: Update security badge data
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Collect aggregate metrics
+        id: inventory
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          # Try to get current security status with error handling
-          if alert_count=$(gh api repos/${{ github.repository }}/dependabot/alerts --jq 'map(select(.state == "open")) | length' 2>/dev/null); then
-            echo "✅ Successfully accessed security alerts API"
-            status="$(if [ $alert_count -eq 0 ]; then echo "secure"; else echo "monitoring"; fi)"
-          else
-            echo "⚠️ Unable to access Dependabot alerts API - using fallback values"
-            alert_count=0
-            status="secure-fallback"
-          fi
-          
-          # Create security metrics file
-          cat > .github/security-metrics.json << EOF
-          {
-            "last_updated": "$(date -u -Iseconds)",
-            "open_alerts": $alert_count,
-            "status": "$status",
-            "next_scan": "$(date -u -d '+1 day' -Iseconds)"
-          }
-          EOF
-          
-          echo "📊 Security metrics updated:"
-          cat .github/security-metrics.json
-
-      - name: Upload security metrics as artifact
+        run: node scripts/ci/security-triage.mjs snapshot
+      - name: Upload security metrics
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
         with:
           name: security-metrics
-          path: .github/security-metrics.json
+          path: security-metrics.json
+          if-no-files-found: error
+          overwrite: true
           retention-days: 30
+      - name: Require a verified inventory
+        env:
+          ALERT_STATUS: ${{ steps.inventory.outputs.status }}
+          ALERT_COUNT: ${{ steps.inventory.outputs.count }}
+        run: |
+          if [[ "$ALERT_STATUS" == secure && "$ALERT_COUNT" == 0 ]]; then exit 0; fi
+          if [[ "$ALERT_STATUS" == monitoring && "$ALERT_COUNT" =~ ^[1-9][0-9]*$ ]]; then exit 0; fi
+          echo "::error::Open Dependabot alert count is unknown."
+          exit 1
+
+  reminder:
+    name: Track outstanding alerts
+    needs: snapshot
+    if: needs.snapshot.outputs.status == 'monitoring' && needs.snapshot.outputs.count > 0
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dependabot-alert-reminder
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Require canonical main
+        run: |
+          [[ "$GITHUB_REPOSITORY" == egarcia74/warp-sql-server-mcp && "$GITHUB_REF" == refs/heads/main ]]
+      - name: Checkout trusted helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Create one generic reminder if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALERT_STATUS: ${{ needs.snapshot.outputs.status }}
+          ALERT_COUNT: ${{ needs.snapshot.outputs.count }}
+        run: node scripts/ci/security-triage.mjs reminder

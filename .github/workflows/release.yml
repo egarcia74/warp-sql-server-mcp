@@ -57,6 +57,7 @@ jobs:
     name: Check for Release-worthy Changes
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read # Required to read git history and commits
     outputs:
       # These outputs are dynamically set by the github-script action below
@@ -64,6 +65,10 @@ jobs:
       release_type: ${{ steps.check.outputs.release_type }} # yamllint disable-line rule:line-length
       skip_reason: ${{ steps.check.outputs.skip_reason }} # yamllint disable-line rule:line-length
     steps:
+      - name: Require canonical repository and branch
+        run: |
+          test "$GITHUB_REPOSITORY" = egarcia74/warp-sql-server-mcp
+          test "$GITHUB_REF" = refs/heads/main
       # On workflow_dispatch, github.sha (GITHUB_SHA) is the tip of the dispatched ref at the
       # moment of dispatch - the commit every later job checks out and tags. When the release
       # script passes the SHA it previewed, a push to main between preview and dispatch makes
@@ -82,6 +87,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -287,6 +293,12 @@ jobs:
             // which would desynchronise the cleanup and dry-run branches.
             if (blockedByPaths) core.setOutput('skip_reason', 'no-packed-changes');
 
+      - name: Require full main CI before granting release permissions
+        if: ${{ !inputs.dry_run && steps.check.outputs.should_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/main-ci-evidence.mjs require
+
   release:
     name: Create Release
     runs-on: ubuntu-latest
@@ -303,6 +315,7 @@ jobs:
       # Without write permissions, repositories lacking RELEASE_TOKEN configuration would fail
       # during tag creation and release publishing, breaking automated release workflows.
       # This is an intentional security trade-off for release pipeline functionality.
+      actions: read
       contents: write # Required for fallback GITHUB_TOKEN to push tags and create releases
     steps:
       # Tag creation and release creation both use
@@ -322,6 +335,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -415,6 +429,12 @@ jobs:
             echo "Bumped to available version: v$CANDIDATE"
           fi
 
+      - name: Recheck main and CI immediately before tagging
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/main-ci-evidence.mjs require
+
       - name: Create Git tag (without committing version bump)
         if: ${{ github.event.inputs.dry_run != 'true' }}
         env:
@@ -424,7 +444,7 @@ jobs:
           node -e 'if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(process.env.VERSION) || /\s/.test(process.env.VERSION)) process.exit(1)'
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git tag -a "v$VERSION" -m "Release v$VERSION" "$GITHUB_SHA"
           # Use authenticated git push with token
           git push "https://$GITHUB_TOKEN@github.com/$GITHUB_REPOSITORY" "v$VERSION"
           echo "✅ Created and pushed tag v$VERSION"

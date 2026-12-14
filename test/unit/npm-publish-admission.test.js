@@ -12,6 +12,7 @@ const publish = workflow.jobs.publish;
 function admitted({
   repository = 'egarcia74/warp-sql-server-mcp',
   event_name = 'workflow_dispatch',
+  tag = 'verified',
   ref = 'refs/heads/main'
 } = {}) {
   const expression = publish.if?.match(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/)?.[1];
@@ -21,7 +22,7 @@ function admitted({
   // though JS rejects it. The exact-main environment restriction must cover that case.
   return runInNewContext(
     expression,
-    { github: { repository, event_name, ref } },
+    { github: { repository, event_name, ref }, needs: { admit: { outputs: { tag } } } },
     { timeout: 1000 }
   );
 }
@@ -35,6 +36,7 @@ describe('npm publishing admission', () => {
   });
 
   it.each([
+    [{ tag: '' }, 'no admitted tag'],
     [{ ref: 'refs/heads/feature' }, 'branch dispatch'],
     [{ event_name: 'push', ref: 'refs/heads/feature' }, 'branch push'],
     [{ ref: 'refs/tags/main' }, 'tag named main'],
