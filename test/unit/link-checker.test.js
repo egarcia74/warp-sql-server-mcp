@@ -1,120 +1,302 @@
-import { describe, test, expect } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import fs from 'fs/promises';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createRequire } from 'node:module';
-import path from 'path';
-import { fileURLToPath, URL } from 'node:url';
+import { checkRemote, readRegularFile } from '../../scripts/docs/check-links.mjs';
 
-const packageJson = createRequire(import.meta.url)('../../package.json');
-const fixture = fileURLToPath(new URL('../', import.meta.url));
-const fixtureBin = fileURLToPath(new URL('./fixtures/link-check-exit/bin/', import.meta.url));
-// The npm scripts intentionally exercise POSIX `find`; native Windows has no `/bin/sh`.
-const testWithPosixShell = process.platform === 'win32' ? test.skip : test;
+const pkg = createRequire(import.meta.url)('../../package.json');
+const config = createRequire(import.meta.url)('../../.markdown-link-check.json');
+let root;
 
-/**
- * Link Checking Tests
- *
- * Following TDD principles, these tests validate:
- * 1. Configuration file exists and is valid
- * 2. NPM scripts are properly defined
- * 3. Configuration settings are comprehensive
- * 4. Integration with build pipeline is correct
- */
-describe('Link Checking Functionality', () => {
-  describe('Configuration', () => {
-    test('should have markdown-link-check configuration file', async () => {
-      const configPath = path.join(process.cwd(), '.markdown-link-check.json');
+function prepare(fixture = {}) {
+  const result = spawnSync(
+    process.execPath,
+    [path.resolve('test/unit/fixtures/link-check-fixture.mjs')],
+    {
+      cwd: root,
+      input: JSON.stringify({ config, ...fixture }),
+      encoding: 'utf8',
+      timeout: 10000
+    }
+  );
+  expect(result.status, result.stderr).toBe(0);
+}
 
-      // Check file exists
-      const configExists = await fs
-        .access(configPath)
-        .then(() => true)
-        .catch(() => false);
-      expect(configExists).toBe(true);
+function run(script, ...extra) {
+  const [cmd, entry, ...args] = pkg.scripts[script].split(' ');
+  expect(cmd).toBe('node');
+  return spawnSync(process.execPath, [path.resolve(entry), ...args, ...extra], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 10000
+  });
+}
 
-      // Check file is valid JSON
-      const configContent = await fs.readFile(configPath, 'utf-8');
-      const config = JSON.parse(configContent);
-
-      // Validate essential configuration properties
-      expect(config).toHaveProperty('timeout');
-      expect(config).toHaveProperty('retryCount');
-      expect(config).toHaveProperty('ignorePatterns');
-      expect(config.ignorePatterns).toBeInstanceOf(Array);
-      expect(config.ignorePatterns.length).toBeGreaterThan(0);
-    });
-
-    test('should ignore localhost and development URLs', async () => {
-      const configPath = path.join(process.cwd(), '.markdown-link-check.json');
-      const configContent = await fs.readFile(configPath, 'utf-8');
-      const config = JSON.parse(configContent);
-
-      const ignoredPatterns = config.ignorePatterns.map(p => p.pattern);
-      expect(ignoredPatterns).toContain('^http://localhost');
-      expect(ignoredPatterns).toContain('^https://localhost');
-      expect(ignoredPatterns).toContain('^mailto:');
-    });
+describe('Markdown link commands', () => {
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'link-check-'));
   });
 
-  describe('NPM Scripts', () => {
-    test('should have links:check script defined', async () => {
-      const packageJsonPath = path.join(process.cwd(), 'package.json');
-      const packageContent = await fs.readFile(packageJsonPath, 'utf-8');
-      const packageJson = JSON.parse(packageContent);
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
-      expect(packageJson.scripts).toHaveProperty('links:check');
-      expect(packageJson.scripts['links:check']).toContain('markdown-link-check');
+  test.each(['links:check', 'links:check:ci'])(
+    '%s resolves nested references, images and fragments, skipping code',
+    script => {
+      const nested = [
+        '# Section',
+        '[jump](#section) [reference][ref] ![image](../image%201.png)',
+        '',
+        '[ref]: ../README.md#documentation',
+        '',
+        '`[code](missing)`',
+        '~~~',
+        '[example](nope)',
+        '~~~'
+      ].join('\n');
+      prepare({ readme: '# Documentation', nested });
+      const ok = run(script);
+      expect(ok.status, ok.stderr).toBe(0);
+      prepare({ nested: nested + '\n![missing](absent.png)\n[broken][bad]\n\n[bad]: absent.md' });
+      const broken = run(script);
+      expect(broken.status).toBe(1);
+      expect(broken.stderr).toContain('absent.png');
+      expect(broken.stderr).toContain('absent.md');
+      expect(broken.stderr).toContain('nested.md');
+    }
+  );
+
+  test.each(['links:check', 'links:check:ci'])(
+    '%s validates inline and block HTML without parsing comments or code',
+    script => {
+      prepare({
+        readme: [
+          'Inline <a href="lost.md">here</a> <img src="lost.png">',
+          '',
+          '<div>',
+          "<a href='lost-block.md'>block</a> <img src=lost-block.png>",
+          '</div>',
+          '',
+          '<!-- <a href="hidden.md">comment</a> -->',
+          '`<img src="example.png">`'
+        ].join('\n')
+      });
+      const result = run(script);
+      expect(result.status).toBe(1);
+      for (const missing of ['lost.md', 'lost.png', 'lost-block.md', 'lost-block.png'])
+        expect(result.stderr).toContain(missing);
+      expect(result.stderr).not.toMatch(/hidden\.md|example\.png/);
+    }
+  );
+
+  test('uses rendered heading text and HTML id/name targets for local jumps', () => {
+    prepare({
+      readme: [
+        '# [Guide](README.md)',
+        '# **Guide**',
+        '<a name="legacy"></a>',
+        '<div id="custom"></div>',
+        '',
+        '[jump](#guide) [duplicate](#guide-1) [named](#legacy) [id](#custom)'
+      ].join('\n')
     });
+    const result = run('links:check');
+    expect(result.status, result.stderr).toBe(0);
+  });
 
-    test('should have links:check:ci script with config', async () => {
-      const packageJsonPath = path.join(process.cwd(), 'package.json');
-      const packageContent = await fs.readFile(packageJsonPath, 'utf-8');
-      const packageJson = JSON.parse(packageContent);
-
-      expect(packageJson.scripts).toHaveProperty('links:check:ci');
-      expect(packageJson.scripts['links:check:ci']).toContain('--config .markdown-link-check.json');
+  test('local validates same-page anchors while CI uses ignores and /docs/ replacement', () => {
+    prepare({ nested: '[broken](#nope)' });
+    expect(run('links:check').status).toBe(1);
+    prepare({
+      nested:
+        '[broken](#nope) [root](/docs/nested.md) [ignored](http://localhost:1) [mail](mailto:dev@example.org)'
     });
+    const ci = run('links:check:ci');
+    expect(ci.status, ci.stderr).toBe(0);
+  });
 
-    testWithPosixShell.each(['links:check', 'links:check:ci'])(
-      '%s exits non-zero when any Markdown file fails',
-      scriptName => {
-        const result = spawnSync('/bin/sh', ['-c', packageJson.scripts[scriptName]], {
-          cwd: fixture,
-          env: {
-            ...process.env,
-            PATH: `${fixtureBin}${path.delimiter}${process.env.PATH ?? ''}`
-          },
-          encoding: 'utf8'
-        });
+  test.each([
+    ['--config'],
+    ['--config', 'other.json'],
+    ['--config', '.markdown-link-check.json', 'extra'],
+    ['--unknown']
+  ])('rejects unsupported arguments %s %s', (...args) => {
+    prepare();
+    const result = run('links:check', ...args);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Usage:');
+  });
 
-        expect(result.status).toBe(1);
+  test.each(['links:check', 'links:check:ci'])('%s includes hidden directories', script => {
+    prepare({ hidden: true });
+    const result = run(script);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('hidden-broken.md');
+  });
+
+  test('refuses a directory as configuration', () => {
+    prepare({ directoryConfig: true });
+    const result = run('links:check:ci');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('regular file');
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'rejects symlinked configuration before reading it',
+    () => {
+      prepare({ symlinkConfig: true });
+      const result = run('links:check:ci');
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('regular file');
+    }
+  );
+
+  test.each([
+    ['httpHeaders', { urls: ['https://github.com'], headers: { 'User-Agent': 'from-file' } }],
+    [
+      'httpHeaders',
+      {
+        urls: ['https://api.github.com'],
+        headers: { ...config.httpHeaders[0].headers, Authorization: 'private' }
       }
-    );
-
-    test('should have markdown-link-check as dev dependency', async () => {
-      const packageJsonPath = path.join(process.cwd(), 'package.json');
-      const packageContent = await fs.readFile(packageJsonPath, 'utf-8');
-      const packageJson = JSON.parse(packageContent);
-
-      expect(packageJson.devDependencies).toHaveProperty('markdown-link-check');
-    });
+    ],
+    ['httpHeaders', { urls: ['https://example.org'], headers: config.httpHeaders[1].headers }],
+    ['ignorePatterns', { pattern: '^(a+)+$' }],
+    ['replacementPatterns', { pattern: '^/docs/', replacement: '../' }],
+    ['replacementPatterns', { pattern: '^.*', replacement: '{{BASEURL}}/docs/' }]
+  ])('rejects unsupported trailing %s rules even with no Markdown', (name, unsupported) => {
+    prepare({ config: { ...config, [name]: [...config[name], unsupported] } });
+    const result = run('links:check:ci');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(name);
   });
 
-  describe('Configuration Validation', () => {
-    test('should handle configuration correctly', async () => {
-      const configPath = path.join(process.cwd(), '.markdown-link-check.json');
-      const configContent = await fs.readFile(configPath, 'utf-8');
-      const config = JSON.parse(configContent);
+  test('rejects paths outside the repository, including symlink escapes', () => {
+    prepare({ outside: true, readme: '[parent](../) [symlink](outside)' });
+    const result = run('links:check:ci');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('../');
+    expect(result.stderr).toContain('outside');
+  });
+});
 
-      // Test configuration completeness
-      expect(config.timeout).toBeDefined();
-      expect(config.retryCount).toBeGreaterThan(0);
-      expect(config.retryOn429).toBe(true);
-      expect(config.aliveStatusCodes).toContain(200);
+describe('repository input descriptors', () => {
+  function fixture() {
+    const stat = { isFile: () => true, dev: 1n, ino: 2n };
+    const handle = {
+      stat: vi.fn().mockResolvedValue(stat),
+      readFile: vi.fn().mockResolvedValue('ok'),
+      close: vi.fn()
+    };
+    const io = {
+      constants: { O_RDONLY: 0, O_NOFOLLOW: 256, O_NONBLOCK: 4 },
+      open: vi.fn().mockResolvedValue(handle),
+      realpath: vi.fn().mockResolvedValue(path.resolve('doc.md')),
+      lstat: vi.fn().mockResolvedValue(stat)
+    };
+    return { io, handle };
+  }
 
-      // Test ignore patterns are comprehensive
-      const patterns = config.ignorePatterns.map(p => p.pattern);
-      expect(patterns.some(p => p.includes('localhost'))).toBe(true);
-    });
+  test('opens once with no-follow and nonblocking flags, reads and closes that handle', async () => {
+    const { io, handle } = fixture();
+    await expect(readRegularFile('doc.md', io)).resolves.toBe('ok');
+    expect(io.open).toHaveBeenCalledTimes(1);
+    expect(io.open).toHaveBeenCalledWith('doc.md', 260);
+    expect(handle.readFile).toHaveBeenCalledWith('utf8');
+    expect(handle.close).toHaveBeenCalledOnce();
+  });
+
+  test.each(['stat', 'readFile'])('closes on %s failure', async operation => {
+    const { io, handle } = fixture();
+    handle[operation].mockRejectedValue(new Error('failed'));
+    await expect(readRegularFile('doc.md', io)).rejects.toThrow('failed');
+    expect(handle.close).toHaveBeenCalledOnce();
+  });
+
+  test('closes non-regular inputs without reading', async () => {
+    const { io, handle } = fixture();
+    handle.stat.mockResolvedValue({ isFile: () => false });
+    await expect(readRegularFile('doc.md', io)).rejects.toThrow('regular file');
+    expect(handle.readFile).not.toHaveBeenCalled();
+    expect(handle.close).toHaveBeenCalledOnce();
+  });
+
+  test.each([0n, 3n, undefined])(
+    'fallback rejects ambiguous or changed file identity %s',
+    async ino => {
+      const { io, handle } = fixture();
+      delete io.constants.O_NOFOLLOW;
+      io.lstat.mockResolvedValue({ isFile: () => true, dev: 1n, ino });
+      await expect(readRegularFile('doc.md', io)).rejects.toThrow('regular file');
+      expect(handle.readFile).not.toHaveBeenCalled();
+      expect(handle.close).toHaveBeenCalledOnce();
+    }
+  );
+
+  test('fallback accepts matching nonzero file identifiers', async () => {
+    const { io, handle } = fixture();
+    delete io.constants.O_NOFOLLOW;
+    await expect(readRegularFile('doc.md', io)).resolves.toBe('ok');
+    expect(io.lstat).toHaveBeenCalledOnce();
+    expect(handle.close).toHaveBeenCalledOnce();
+  });
+
+  test('fails closed on an escape before or after resolution', async () => {
+    const { io, handle } = fixture();
+    await expect(readRegularFile('../doc.md', io)).rejects.toThrow('outside repository');
+    expect(io.open).not.toHaveBeenCalled();
+    io.realpath.mockResolvedValue(path.resolve('../doc.md'));
+    await expect(readRegularFile('doc.md', io)).rejects.toThrow('outside repository');
+    expect(handle.readFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('HTTP link checks', () => {
+  const response = (status, headers = {}) => ({ status, headers: new globalThis.Headers(headers) });
+  test('rechecks headers at every redirect, falls back to GET and accepts configured 206', async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(response(302, { location: 'https://github.com.example.org/' }))
+      .mockResolvedValueOnce(response(405))
+      .mockResolvedValueOnce(response(206));
+    await checkRemote('https://github.com/', config, request);
+    expect(request.mock.calls[0][1].headers).toHaveProperty('User-Agent');
+    expect(request.mock.calls[1][1].headers).toEqual({});
+    expect(request.mock.calls[2][1].method).toBe('GET');
+    expect(request.mock.calls[0][1].signal).toBeInstanceOf(globalThis.AbortSignal);
+  });
+  test('uses fixed profiles only on exact GitHub origins', async () => {
+    const request = vi.fn().mockResolvedValue(response(200));
+    await checkRemote('https://api.github.com/path', config, request);
+    await checkRemote('https://github.com/path', config, request);
+    await checkRemote('http://github.com/path', config, request);
+    await checkRemote('https://github.com:8042/', config, request);
+    expect(request.mock.calls.map(([, opts]) => opts.headers)).toEqual([
+      { 'User-Agent': 'warp-sql-server-mcp-link-checker', Accept: 'application/vnd.github+json' },
+      { 'User-Agent': 'warp-sql-server-mcp-link-checker' },
+      {},
+      {}
+    ]);
+  });
+  test('retries a bounded number of times on rate limiting', async () => {
+    const request = vi.fn().mockResolvedValue(response(429, { 'Retry-After': '0' }));
+    await expect(checkRemote('https://example.org/', config, request)).rejects.toThrow('429');
+    expect(request).toHaveBeenCalledTimes(1 + config.retryCount);
+  });
+  test.each(['file:///tmp/x', 'https://user:pass@example.org/'])(
+    'rejects unsafe redirect %s',
+    async location => {
+      const request = vi.fn().mockResolvedValue(response(301, { location }));
+      await expect(checkRemote('https://example.org/', {}, request)).rejects.toThrow();
+      expect(request).toHaveBeenCalledTimes(1);
+    }
+  );
+  test('fails on redirect loops and network errors', async () => {
+    const loop = vi.fn().mockResolvedValue(response(302, { location: '/' }));
+    await expect(checkRemote('https://example.org/', {}, loop)).rejects.toThrow(/redirect/);
+    expect(loop.mock.calls.length).toBeLessThanOrEqual(9);
+    const offline = vi.fn().mockRejectedValue(new Error('timeout'));
+    await expect(checkRemote('https://example.org/', {}, offline)).rejects.toThrow('timeout');
   });
 });

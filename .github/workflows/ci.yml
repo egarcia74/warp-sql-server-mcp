@@ -2,6 +2,9 @@ name: CI
 
 on:
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '13,43 * * * *'
   push:
     branches: [main]
 
@@ -12,12 +15,56 @@ env:
   NODE_VERSION: '22'
 
 jobs:
+  # PR and push jobs run independently of the recovery API, even on admission failure.
+  admission:
+    name: CI admission
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      full: ${{ steps.recover.outputs.full }}
+    steps:
+      - name: Require canonical main before recovery checkout
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          test "$GITHUB_REPOSITORY" = egarcia74/warp-sql-server-mcp
+          test "$GITHUB_REF" = refs/heads/main
+
+      - name: Checkout recovery policy
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check main CI evidence
+        id: recover
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/main-ci-evidence.mjs recover
+
+      - name: Run full CI
+        if: github.event_name == 'push' || github.event_name == 'pull_request' || steps.recover.outputs.full == 'true'
+        run: echo "Running full validation"
+
+      - name: No CI required
+        if: github.event_name == 'schedule' && steps.recover.outputs.full == 'false'
+        run: echo "CI already running or verified"
+
   lint:
+    needs: admission
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push' || (needs.admission.result == 'success' && needs.admission.outputs.full == 'true'))
     name: Code Quality & Linting
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -53,6 +100,9 @@ jobs:
         run: npm run docs:check
 
   test:
+    needs: admission
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push' || (needs.admission.result == 'success' && needs.admission.outputs.full == 'true'))
     name: Tests
     runs-on: ubuntu-latest
     strategy:
@@ -61,6 +111,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -75,11 +128,17 @@ jobs:
         run: npm test
 
   windows-docker-credential-safety:
+    needs: admission
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push' || (needs.admission.result == 'success' && needs.admission.outputs.full == 'true'))
     name: Windows Docker Credential Safety
     runs-on: windows-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -98,7 +157,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     concurrency:
-      group: sonar-${{ github.event_name == 'push' && 'main' || format('pr-{0}', github.event.pull_request.number) }}
+      group: sonar-${{ github.event_name != 'pull_request' && 'main' || format('pr-{0}', github.event.pull_request.number) }}
       cancel-in-progress: false
       queue: max
     permissions:
@@ -147,12 +206,12 @@ jobs:
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        continue-on-error: ${{ github.actor == 'dependabot[bot]' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
+        continue-on-error: ${{ github.event_name == 'pull_request' && (github.actor == 'dependabot[bot]' || github.event.pull_request.head.repo.full_name != github.repository) }}
         with:
           directory: ./coverage
           # Fork and Dependabot PRs do not receive the Actions secret. Keep their
           # upload best-effort while requiring a successful upload for trusted runs.
-          fail_ci_if_error: ${{ github.actor != 'dependabot[bot]' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+          fail_ci_if_error: ${{ github.event_name != 'pull_request' || (github.actor != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository) }}
           disable_search: true
           files: ./coverage/lcov.info
           flags: unittests
@@ -181,11 +240,17 @@ jobs:
           args: -Dsonar.scm.revision=${{ github.event.pull_request.head.sha || github.sha }}
 
   security:
+    needs: admission
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push' || (needs.admission.result == 'success' && needs.admission.outputs.full == 'true'))
     name: Security Audit
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -204,10 +269,13 @@ jobs:
     name: Integration Tests
     runs-on: ubuntu-latest
     needs: [lint, test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -219,30 +287,37 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Run integration tests
-        run: npm run test:integration || echo "No integration tests configured"
-        continue-on-error: true
+        run: npm run test:integration
 
   build:
-    name: Build Check
+    name: Packed CLI (22.12.0)
     runs-on: ubuntu-latest
     needs: [lint, test]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Setup Node.js
+      - name: Setup minimum production Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          node-version: '22.12.0'
+          package-manager-cache: false
 
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
+      - name: Verify locked production install
+        run: npm ci --ignore-scripts --omit=dev
 
-      - name: Build project
-        run: npm run build || echo "No build script configured"
-        continue-on-error: true
-
-      - name: Check bundle size
-        run: npm run size-check || echo "No size-check script configured"
-        continue-on-error: true
+      - name: Install and run the packed CLI as a consumer
+        shell: bash
+        run: |
+          set -euo pipefail
+          target=$(mktemp -d)
+          archive=$(npm pack --ignore-scripts --silent --pack-destination "$target")
+          expected=$(node -p "const pkg = require('./package.json'); pkg.name + ' v' + pkg.version")
+          cd "$target"
+          npm install --ignore-scripts --omit=dev --engine-strict "./$archive"
+          actual=$(./node_modules/.bin/warp-sql-server-mcp --version)
+          test "$actual" = "$expected"
+          ./node_modules/.bin/warp-sql-server-mcp --help
