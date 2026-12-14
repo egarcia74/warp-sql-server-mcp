@@ -69,6 +69,22 @@ describe('Manual review notices', () => {
     expect(run({ pages: [[bot(notice + '\n')]] }).stdout).toBe(notice);
   });
 
+  it('ignores deleted users and nonbot bodies but posts on ambiguous history', () => {
+    const deleted = { user: null, body: null };
+    const other = { user: { login: 'other' }, body: null };
+    expect(run({ pages: [[previous, deleted, other]] }).stdout).toBe('');
+    for (const item of [bot(null), {}, { user: {} }, { user: { login: '' } }, null]) {
+      expect(run({ pages: [[previous, item]] }).stdout).toBe(notice);
+    }
+  });
+
+  it('groups classifications by PR separately from edits that skip the classifier', () => {
+    const concurrency = workflow('dependabot-auto-merge').concurrency;
+    expect(concurrency.group).toContain('github.event.pull_request.number');
+    expect(concurrency.group).toContain("&& 'skip' || 'classify'");
+    expect(concurrency['cancel-in-progress']).toBe(true);
+  });
+
   it('posts changed reasons, reversions, and recovery after an emergency', () => {
     const changed = run({ pages: [[previous]], reason: 'a protected update' }).stdout;
     expect(changed).toContain('a protected update');
@@ -107,6 +123,12 @@ describe('Performance reports', () => {
     const upload = perf.jobs['bundle-analysis'].steps.find(step =>
       step.uses?.startsWith('actions/upload-artifact@')
     );
+    const steps = perf.jobs['bundle-analysis'].steps;
+    expect(steps.at(-3).id).toBe('bundle-report');
+    expect(steps.at(-3).run).toContain('>> bundle-report.md');
+    expect(steps.at(-2)).toBe(upload);
+    expect(upload['continue-on-error']).toBeUndefined();
+    expect(steps.at(-1).if).toBe("!cancelled() && steps.bundle-report.outcome == 'success'");
     expect(upload.with).toEqual({
       name: 'bundle-analysis-report',
       path: 'bundle-report.md',

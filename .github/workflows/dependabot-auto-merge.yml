@@ -265,6 +265,8 @@ jobs:
 
           ⏸️ **Auto-merge disabled** - merge manually after review."
 
+          # The workflow groups classifications by PR. Cancellation cannot retract
+          # an in-flight API request, so routine deduplication is best effort.
           # GitHub lists issue comments in ascending ID order. Include emergency
           # notices so a later successful hold can explicitly supersede a warning.
           # A failed lookup (even after partial output) must never silence a notice.
@@ -278,7 +280,11 @@ jobs:
               select(length == 1) | .[0]
               | select(type == "array" and length > 0 and all(.[]; type == "array"))
               | add
-              | select(all(.[]; (.user.login | type) == "string" and (.body | type) == "string"))
+              | select(all(.[];
+                  type == "object" and has("user") and
+                  (.user == null or
+                    ((.user.login | type) == "string" and .user.login != "" and
+                    (.user.login != "github-actions[bot]" or (.body | type) == "string")))))
               | map(select(manual_notice)) | last.body == $expected
             ' > /dev/null
           then

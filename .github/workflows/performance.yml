@@ -133,6 +133,7 @@ jobs:
           rm -f memory-analysis.tmp
 
       - name: Performance benchmarks
+        id: bundle-report
         run: |
           echo "### ⚡ Performance Benchmarks" >> bundle-report.md
           echo "" >> bundle-report.md
@@ -176,6 +177,7 @@ jobs:
           retention-days: 30
 
       - name: Publish bundle report in job summary
+        if: "!cancelled() && steps.bundle-report.outcome == 'success'"
         run: cat bundle-report.md >> "$GITHUB_STEP_SUMMARY"
 
   dependency-analysis:
