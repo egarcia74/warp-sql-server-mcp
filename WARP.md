@@ -1826,7 +1826,16 @@ practice means the merge of the version-bump PR above. It can also be retried by
 repository, event and main ref, checks out that event SHA, and requests the `npm-publish`
 environment. GitHub expression string equality ignores case, so a case-variant branch ref such as
 `refs/heads/MAIN` can pass the YAML check. The required exact-main environment branch rule must
-reject it. The tag and npm-version gates below decide whether an admitted run publishes:
+reject it.
+
+Pushes and manual retries share one queue from admission through publication. New runs
+wait for the active run to finish. GitHub allows 100 pending runs and cancels additional arrivals.
+Off-main dispatches can delay the queue before admission rejects them. Older workflow
+revisions may run outside this queue. Check for outstanding runs before retrying.
+For an authorized retry, confirm the current main commit, its CI results, the release tag,
+npm version availability and trusted publisher settings again.
+
+The tag and npm-version gates below decide whether an admitted run publishes:
 
 - It publishes only when a tag matching the new `package.json` version already exists, and skips if
   that version is already on npm - so a `package.json` edit that is not a release bump is a no-op.

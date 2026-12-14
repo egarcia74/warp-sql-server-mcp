@@ -28,6 +28,17 @@ function admitted({
 }
 
 describe('npm publishing admission', () => {
+  it('queues pushes and retries together before admission through publication', () => {
+    expect(workflow.concurrency).toEqual({
+      group: 'npm-publish-warp-sql-server-mcp',
+      'cancel-in-progress': false,
+      queue: 'max'
+    });
+    for (const job of Object.values(workflow.jobs)) {
+      expect(job).not.toHaveProperty('concurrency');
+    }
+  });
+
   it('accepts only the intended push and manual retry on main', () => {
     expect(workflow.on.push).toEqual({ branches: ['main'], paths: ['package.json'] });
     expect(workflow.on).toHaveProperty('workflow_dispatch');
