@@ -34,7 +34,8 @@ async function* pages(get, path, key) {
       path + (path.includes('?') ? '&' : '?') + 'per_page=100&page=' + (1 + offset / 100)
     );
     total ??= result.total_count;
-    const items = result[key];
+    check(key === 'workflow_runs' || key === 'jobs', 'Unknown CI collection');
+    const items = key === 'workflow_runs' ? result.workflow_runs : result.jobs;
     check(
       Number.isSafeInteger(total) &&
         total >= 0 &&

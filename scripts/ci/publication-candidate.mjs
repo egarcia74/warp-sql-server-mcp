@@ -6,6 +6,15 @@ import { pathToFileURL } from 'node:url';
 const project = 'egarcia74/warp-sql-server-mcp';
 const packageName = '@' + project;
 
+// Match the release-tree verifier's core and optional suffix grammar.
+function validVersion(version) {
+  if (typeof version !== 'string' || version.length > 256) return false;
+  const index = version.search(/[-+]/);
+  if (index >= 0 && !/^[0-9A-Za-z.-]+$/.test(version.slice(index + 1))) return false;
+  const core = index < 0 ? version : version.slice(0, index);
+  return /^\d+\.\d+\.\d+$/.test(core);
+}
+
 export async function publicationCandidate({
   name,
   version,
@@ -13,11 +22,7 @@ export async function publicationCandidate({
   readRegistry,
   expectedTag
 }) {
-  if (
-    name !== packageName ||
-    typeof version !== 'string' ||
-    !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)
-  )
+  if (name !== packageName || !validVersion(version))
     throw new Error('Unexpected release identity');
   const tag = resolveTag('refs/tags/v' + version);
   if (expectedTag && tag !== expectedTag) throw new Error('Release tag changed after admission');
