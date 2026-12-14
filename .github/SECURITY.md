@@ -126,8 +126,9 @@ source (`lib/security/`):
 - **Live integration suite** (`test/integration/`, Docker SQL Server) — exercises all
   three tiers against a real instance on every release.
 - **CodeQL** on every push/PR and weekly; **OSSF Scorecard** on `main` and weekly.
-- **Dependabot** daily, with a triage workflow (`security-triage.yml`) that opens issues
-  for new alerts.
+- **Dependabot** daily, with a triage workflow (`security-triage.yml`) that opens one generic
+  reminder for a verified nonempty inventory. Review alert details privately. A failed
+  inventory read reports an unknown count and fails the workflow without opening an issue.
 
 ## 🔄 Dependency and supply-chain policy
 
