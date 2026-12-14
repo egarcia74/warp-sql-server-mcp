@@ -3,7 +3,7 @@
  * network destinations, including hosts reachable from the developer machine.
  * The separately pinned docs workflow has its own configuration.
  */
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { URL, pathToFileURL } from 'node:url';
@@ -15,8 +15,9 @@ const markdown = new MarkdownIt({ linkify: true, html: true });
 // Bare hostnames would mistake file names and version strings for websites.
 markdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 
-function* documents(directory) {
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+async function* documents(directory) {
+  confined(await fs.realpath(confined(directory)));
+  for await (const entry of await fs.opendir(directory)) {
     const file = path.join(directory, entry.name);
     if (entry.isDirectory() && !['node_modules', '.git', '.worktrees'].includes(entry.name)) {
       yield* documents(file);
@@ -49,10 +50,10 @@ function headingSlug(heading) {
 
 // Parse the rendered document once. Markdown references and literal HTML share
 // the same link handling, and escaped examples in code remain plain text.
-function parseDocument(file) {
+async function parseDocument(file) {
   const anchors = new Set();
   const links = new Set();
-  const html = markdown.render(fs.readFileSync(file, 'utf8'));
+  const html = markdown.render(await readRegularFile(file));
   for (const node of descendants(parseFragment(html))) {
     for (const { name, value } of node.attrs ?? []) {
       if (name === 'id' || (node.tagName === 'a' && name === 'name')) anchors.add(value);
@@ -145,14 +146,53 @@ function confined(file) {
   return file;
 }
 
-function checkLocal(file, link, anchors) {
+// O_NOFOLLOW prevents final-component symlinks. O_NONBLOCK ensures that a
+// FIFO cannot hang the process before the regular-file check. On platforms
+// without O_NOFOLLOW, inspect the path *after* opening and require it to
+// identify the same regular file. Never reopen a checked pathname to read it.
+export async function readRegularFile(file, io = fs) {
+  confined(file);
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = io.constants;
+  const reason =
+    file === '.markdown-link-check.json'
+      ? 'Link configuration must be a regular file'
+      : 'Markdown input must be a regular file';
+  const handle = await io
+    .open(file, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0))
+    .catch(error => {
+      if (['ELOOP', 'EISDIR', 'EMLINK'].includes(error.code))
+        throw new Error(reason, { cause: error });
+      throw error;
+    });
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile()) throw new Error(reason);
+    if (!O_NOFOLLOW) {
+      const current = await io.lstat(file, { bigint: true });
+      if (
+        !current.isFile() ||
+        !opened.ino ||
+        opened.dev == null ||
+        opened.dev !== current.dev ||
+        opened.ino !== current.ino
+      )
+        throw new Error(reason);
+    }
+    confined(await io.realpath(file));
+    return await handle.readFile('utf8');
+  } finally {
+    await handle.close();
+  }
+}
+
+async function checkLocal(file, link, anchors) {
   if (link.startsWith('#')) {
     if (!anchors.has(decodeURIComponent(link.slice(1)))) throw new Error('Missing section');
     return;
   }
   const target = decodeURIComponent(link.split(/[?#]/, 1)[0]);
   const resolved = confined(path.resolve(path.dirname(file), target));
-  confined(fs.realpathSync(resolved));
+  confined(await fs.realpath(resolved));
 }
 
 // The checked-in file uses legacy pattern syntax. Treat those exact strings
@@ -165,17 +205,14 @@ const prefixes = new Map([
   ['^#.*', '#']
 ]);
 
-function readConfig(args) {
+async function readConfig(args) {
   if (args.length === 0) return { ignore: [] };
   if (args.length !== 2 || args[0] !== '--config' || args[1] !== '.markdown-link-check.json') {
     throw new Error(
       'Usage: node scripts/docs/check-links.mjs [--config .markdown-link-check.json]'
     );
   }
-  if (!fs.lstatSync('.markdown-link-check.json').isFile()) {
-    throw new Error('Link configuration must be a regular file');
-  }
-  const config = JSON.parse(fs.readFileSync('.markdown-link-check.json', 'utf8'));
+  const config = JSON.parse(await readRegularFile('.markdown-link-check.json'));
   if (!isDeepStrictEqual(config.httpHeaders, profiles)) throw new Error('Unsupported httpHeaders');
   if (
     !isDeepStrictEqual(config.replacementPatterns, [
@@ -194,11 +231,11 @@ function readConfig(args) {
 }
 
 async function main(args) {
-  const config = readConfig(args);
+  const config = await readConfig(args);
   const remote = new Map();
   let count = 0;
-  for (const file of documents('.')) {
-    const { anchors, links } = parseDocument(file);
+  for await (const file of documents('.')) {
+    const { anchors, links } = await parseDocument(file);
     for (const original of links) {
       if (config.ignore.some(prefix => original.startsWith(prefix))) continue;
       count++;
@@ -209,7 +246,7 @@ async function main(args) {
         remote.get(link).push(file);
       } else if (!/^mailto:/i.test(link)) {
         try {
-          checkLocal(file, link, anchors);
+          await checkLocal(file, link, anchors);
         } catch (error) {
           console.error('%s: %s (%s)', file, original, error.message);
           process.exitCode = 1;

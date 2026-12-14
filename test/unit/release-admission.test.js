@@ -85,3 +85,11 @@ it('pins Ubuntu system tools and restricts their child PATH', () => {
     expect(helper).toContain("PATH: '/usr/bin:/bin'");
   }
 });
+
+it('bounds tag input and rejects empty suffixes and whitespace', async () => {
+  const longest = '1.2.3-' + 'a'.repeat(250);
+  expect(await check(registry, { version: longest })).toEqual({ version: longest, tag });
+  for (const invalid of [longest + 'a', '1.2.3-', '1.2.3+', '1.2.3 ', '1.2.3\n']) {
+    await expect(check(registry, { version: invalid })).rejects.toThrow();
+  }
+});

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { checkRemote } from '../../scripts/docs/check-links.mjs';
+import { checkRemote, readRegularFile } from '../../scripts/docs/check-links.mjs';
 
 const pkg = createRequire(import.meta.url)('../../package.json');
 const config = createRequire(import.meta.url)('../../.markdown-link-check.json');
@@ -128,6 +128,20 @@ describe('Markdown link commands', () => {
     expect(result.stderr).toContain('Usage:');
   });
 
+  test.each(['links:check', 'links:check:ci'])('%s includes hidden directories', script => {
+    prepare({ hidden: true });
+    const result = run(script);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('hidden-broken.md');
+  });
+
+  test('refuses a directory as configuration', () => {
+    prepare({ directoryConfig: true });
+    const result = run('links:check:ci');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('regular file');
+  });
+
   test.skipIf(process.platform === 'win32')(
     'rejects symlinked configuration before reading it',
     () => {
@@ -164,6 +178,77 @@ describe('Markdown link commands', () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('../');
     expect(result.stderr).toContain('outside');
+  });
+});
+
+describe('repository input descriptors', () => {
+  function fixture() {
+    const stat = { isFile: () => true, dev: 1n, ino: 2n };
+    const handle = {
+      stat: vi.fn().mockResolvedValue(stat),
+      readFile: vi.fn().mockResolvedValue('ok'),
+      close: vi.fn()
+    };
+    const io = {
+      constants: { O_RDONLY: 0, O_NOFOLLOW: 256, O_NONBLOCK: 4 },
+      open: vi.fn().mockResolvedValue(handle),
+      realpath: vi.fn().mockResolvedValue(path.resolve('doc.md')),
+      lstat: vi.fn().mockResolvedValue(stat)
+    };
+    return { io, handle };
+  }
+
+  test('opens once with no-follow and nonblocking flags, reads and closes that handle', async () => {
+    const { io, handle } = fixture();
+    await expect(readRegularFile('doc.md', io)).resolves.toBe('ok');
+    expect(io.open).toHaveBeenCalledTimes(1);
+    expect(io.open).toHaveBeenCalledWith('doc.md', 260);
+    expect(handle.readFile).toHaveBeenCalledWith('utf8');
+    expect(handle.close).toHaveBeenCalledOnce();
+  });
+
+  test.each(['stat', 'readFile'])('closes on %s failure', async operation => {
+    const { io, handle } = fixture();
+    handle[operation].mockRejectedValue(new Error('failed'));
+    await expect(readRegularFile('doc.md', io)).rejects.toThrow('failed');
+    expect(handle.close).toHaveBeenCalledOnce();
+  });
+
+  test('closes non-regular inputs without reading', async () => {
+    const { io, handle } = fixture();
+    handle.stat.mockResolvedValue({ isFile: () => false });
+    await expect(readRegularFile('doc.md', io)).rejects.toThrow('regular file');
+    expect(handle.readFile).not.toHaveBeenCalled();
+    expect(handle.close).toHaveBeenCalledOnce();
+  });
+
+  test.each([0n, 3n, undefined])(
+    'fallback rejects ambiguous or changed file identity %s',
+    async ino => {
+      const { io, handle } = fixture();
+      delete io.constants.O_NOFOLLOW;
+      io.lstat.mockResolvedValue({ isFile: () => true, dev: 1n, ino });
+      await expect(readRegularFile('doc.md', io)).rejects.toThrow('regular file');
+      expect(handle.readFile).not.toHaveBeenCalled();
+      expect(handle.close).toHaveBeenCalledOnce();
+    }
+  );
+
+  test('fallback accepts matching nonzero file identifiers', async () => {
+    const { io, handle } = fixture();
+    delete io.constants.O_NOFOLLOW;
+    await expect(readRegularFile('doc.md', io)).resolves.toBe('ok');
+    expect(io.lstat).toHaveBeenCalledOnce();
+    expect(handle.close).toHaveBeenCalledOnce();
+  });
+
+  test('fails closed on an escape before or after resolution', async () => {
+    const { io, handle } = fixture();
+    await expect(readRegularFile('../doc.md', io)).rejects.toThrow('outside repository');
+    expect(io.open).not.toHaveBeenCalled();
+    io.realpath.mockResolvedValue(path.resolve('../doc.md'));
+    await expect(readRegularFile('doc.md', io)).rejects.toThrow('outside repository');
+    expect(handle.readFile).not.toHaveBeenCalled();
   });
 });
 

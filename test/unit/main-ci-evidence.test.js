@@ -251,3 +251,12 @@ describe('CI workflow wiring', () => {
     ).toContain("github.event_name != 'pull_request'");
   });
 });
+
+it('does not mistake an unrelated API collection for missing CI', async () => {
+  const get = api();
+  await expect(
+    decide('recover', env, async p =>
+      p.includes('/runs?') ? { total_count: 0, jobs: [] } : get(p)
+    )
+  ).rejects.toThrow();
+});

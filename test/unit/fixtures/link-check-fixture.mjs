@@ -1,9 +1,11 @@
 // Called in a fresh temporary cwd. Use only fixed fixture names and never
 // change the test worker's own cwd or accept output paths from the parent.
 import fs from 'node:fs';
-import os from 'node:os';
+import { json } from 'node:stream/consumers';
 
-const { readme, nested, config, symlinkConfig, outside } = JSON.parse(fs.readFileSync(0, 'utf8'));
+const { readme, nested, config, symlinkConfig, outside, hidden, directoryConfig } = await json(
+  process.stdin
+);
 if (readme !== undefined) fs.writeFileSync('README.md', readme);
 if (nested !== undefined) {
   fs.mkdirSync('docs', { recursive: true });
@@ -12,8 +14,13 @@ if (nested !== undefined) {
   fs.mkdirSync('node_modules', { recursive: true });
   fs.writeFileSync('node_modules/ignore.md', '[dependency](missing)');
 }
-if (outside) fs.symlinkSync(os.tmpdir(), 'outside', 'junction');
-if (symlinkConfig) {
+if (hidden) {
+  fs.mkdirSync('.github');
+  fs.writeFileSync('.github/hidden.md', '[missing](hidden-broken.md)');
+}
+if (outside) fs.symlinkSync('..', 'outside', 'junction');
+if (directoryConfig) fs.mkdirSync('.markdown-link-check.json');
+else if (symlinkConfig) {
   fs.writeFileSync('other.json', JSON.stringify(config));
   fs.symlinkSync('other.json', '.markdown-link-check.json');
 } else {
