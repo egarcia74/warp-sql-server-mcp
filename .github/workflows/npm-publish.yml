@@ -11,6 +11,13 @@ on:
   # whether an admitted main run has anything to publish.
   workflow_dispatch:
 
+# Hold one slot from eligibility checks through publication so a retry checks
+# npm after the previous run finishes. Keep pushes and manual retries together.
+concurrency:
+  group: npm-publish-warp-sql-server-mcp
+  cancel-in-progress: false
+  queue: max
+
 permissions:
   contents: read
 
