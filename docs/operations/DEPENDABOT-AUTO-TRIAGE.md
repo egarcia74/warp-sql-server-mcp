@@ -211,20 +211,17 @@ PR without anyone revisiting it.
 
 ### Daily Monitoring
 
-The system runs automated security scans:
-
-- **Schedule**: Daily at 6:00 AM UTC
-- **Triggers**: Also runs on dependency file changes
-- **Scope**: All npm dependencies and GitHub Actions
+The security triage workflow checks **open Dependabot alerts** on `main` at 06:00 UTC,
+on pushes that change the dependency manifests or Dependabot configuration, and on
+manual dispatch. This is an inventory read, separate from npm audit and code scanning.
 
 ### Automatic Issue Creation
 
-For each security alert, the system:
-
-1. **Creates GitHub Issue** with detailed analysis
-2. **Assigns Labels** based on severity
-3. **Sets Priority** with defined SLA
-4. **Provides Action Plan** with specific steps
+Only a complete, nonempty inventory permits the separate issue writer to run. It keeps
+one generic reminder open, without package names, severity, advisory text or alert IDs.
+Maintainers review the details privately in the repository Security view. Close the
+reminder once triage is complete. A later positive scan can open a new reminder.
+A failed issue lookup stops creation to avoid duplicate reminders.
 
 ### Severity-Based SLA
 
@@ -251,22 +248,24 @@ For each security alert, the system:
 - **`.github/SECURITY.md`**: Security policy and reporting procedures
 - **`.github/PULL_REQUEST_TEMPLATE/dependabot.md`**: PR review template
 - **`test/unit/classify-dependabot-pr.test.js`**: the classifier's tests
-- **`.github/security-metrics.json`**: Real-time security status tracking
+- **`scripts/ci/security-triage.mjs`**: alert validation, aggregate metrics and reminder logic
 
 ## 📈 Monitoring and Metrics
 
 ### Security Metrics Tracking
 
-The system maintains real-time metrics:
+Each scan uploads `security-metrics.json` in the `security-metrics` artifact for 30 days.
+Read `last_updated` alongside the result. A previous successful scan cannot establish the
+current state.
 
-```json
-{
-  "last_updated": "2025-08-31T06:29:32.000Z",
-  "open_alerts": 0,
-  "status": "secure",
-  "next_scan": "2025-09-01T06:00:00.000Z"
-}
-```
+| Status        | Open alerts | Meaning                                                   |
+| ------------- | ----------- | --------------------------------------------------------- |
+| `secure`      | `0`         | Complete response with no open Dependabot alerts          |
+| `monitoring`  | Positive    | Complete response with open Dependabot alerts             |
+| `unavailable` | `null`      | Unknown count. The workflow fails after uploading metrics |
+
+Treat a missing report as unknown. Never infer overall repository security from an empty
+Dependabot inventory.
 
 ### Workflow Status
 
@@ -279,8 +278,10 @@ gh run list --workflow="dependabot-auto-merge.yml"
 # Check security alert triage
 gh run list --workflow="security-triage.yml"
 
-# View current security status
-cat .github/security-metrics.json
+# Use the latest main run ID, including failed runs. Download into a fresh directory.
+report_dir=$(mktemp -d)
+gh run download "$RUN_ID" --name security-metrics --dir "$report_dir"
+cat "$report_dir/security-metrics.json"
 ```
 
 ## 🛠️ Manual Operations
@@ -289,10 +290,15 @@ cat .github/security-metrics.json
 
 ```bash
 # Trigger manual security triage
-gh workflow run security-triage.yml
+gh workflow run security-triage.yml --ref main
 
-# Check for new Dependabot alerts
-gh api repos/$REPO/dependabot/alerts
+# Recheck with an authorized local account and the same validation.
+node --input-type=module -e '
+  import { collectMetrics } from "./scripts/ci/security-triage.mjs";
+  const report = collectMetrics();
+  console.log(report);
+  if (report.status === "unavailable") process.exitCode = 1;
+'
 ```
 
 ### Override Auto-Merge
@@ -325,9 +331,11 @@ For critical vulnerabilities:
 
 #### Security Alerts Not Creating Issues
 
-1. **Verify permissions**: `security-events: read` and `issues: write`
-2. **Check API access**: GitHub token has repository access
-3. **Review workflow logs**: Check for API rate limits
+1. Confirm a complete positive inventory and check for an existing open reminder.
+2. Verify the reader's built-in token has `vulnerability-alerts: read`. The separate
+   reminder job needs `issues: write`. Both jobs use `contents: read` for the helper.
+3. Check for API denial, rate limits and incomplete pagination. Re-run on `main` after
+   resolving the failure. Never paste private alert details into the issue.
 
 #### False Positives
 
@@ -353,22 +361,9 @@ For critical vulnerabilities:
 
 ## 🎯 Success Metrics
 
-### Automation Effectiveness
+### Automation Effectiveness Targets
 
 - **Auto-merge rate**: ~80% for development dependencies
 - **Security response time**: < 24 hours for critical issues
 - **Manual overhead reduction**: ~70% fewer manual dependency reviews
 - **Security coverage**: 100% vulnerability tracking
-
-### Security Posture
-
-- **Current status**: ✅ 0 open security alerts
-- **Response SLA**: ✅ Met for all severity levels
-- **Supply chain security**: ✅ Pinned dependencies
-- **Audit trail**: ✅ Complete tracking and metrics
-
----
-
-**Configuration Status**: ✅ Active and Validated  
-**Last Updated**: 2025-08-31  
-**System Version**: 2.0

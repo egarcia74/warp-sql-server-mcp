@@ -1807,6 +1807,16 @@ gh run watch <run-id>
 - Dry runs: Set `dry_run=true` to preview the computed version and changelog without creating a
   tag, GitHub Release, or version-bump PR. The run summary includes the preview.
 
+#### Recovering main CI
+
+CI checks for missing validation of the latest main commit every 30 minutes. This can skip
+intermediate commits. A scheduled run marked `No CI required` is never release evidence.
+To retry a failed run or validate a new tip immediately, run `gh workflow run ci.yml --ref main`.
+Wait for a complete successful attempt including both test jobs, integration and the installed
+CLI on Node 22.12.0. A partial rerun cannot authorize release. The release workflow checks
+the latest substantive run on the exact dispatch commit before granting release permissions
+and again before tagging. Dry runs still preview changes without needing successful CI.
+
 #### Publishing to npm
 
 Publishing is a separate workflow, `.github/workflows/npm-publish.yml`. It is **not** triggered by
@@ -1820,7 +1830,12 @@ reject it. The tag and npm-version gates below decide whether an admitted run pu
 
 - It publishes only when a tag matching the new `package.json` version already exists, and skips if
   that version is already on npm - so a `package.json` edit that is not a release bump is a no-op.
-- It runs `npm run test:unit` before publishing.
+- Read-only admission checks the exact remote tag and npm version metadata, runs
+  `npm run test:unit` and waits up to 30 minutes for complete CI on the **bump** commit.
+  After a timeout, verify main CI and retry the publish workflow manually. The publishing
+  job rechecks main, the unchanged tag, registry and packed tree before publication.
+  Check `npm trust list @egarcia74/warp-sql-server-mcp` before authorizing a release.
+  If publisher settings cannot be verified, keep the release on hold.
 - It authenticates with npm Trusted Publishing: the job's OIDC `id-token` is exchanged for a
   short-lived npm credential, so there is no `NPM_TOKEN` secret to rotate or to expire under a
   release (the 2.0.0 publish failed exactly that way). Before this workflow is relied upon,
