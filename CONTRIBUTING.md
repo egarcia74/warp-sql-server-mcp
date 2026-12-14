@@ -149,6 +149,10 @@ When you run `npm run hooks:install`, two git hooks are installed:
    - Markdown formatting validation
    - Dead link checking
 
+Run `npm run links:check`, `npm run links:check:ci` and the checks that invoke them only in a
+trusted worktree. Markdown links and HTTP redirects can direct requests to any destination reachable
+from your machine, including internal hosts. Review changes to links before running these checks.
+
 ### Testing
 
 This project uses Vitest for testing. Tests are located in the `test/` directory.

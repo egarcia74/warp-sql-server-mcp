@@ -74,3 +74,14 @@ it('keeps the wait outside OIDC and gates the final tree check on a stable tag',
   expect(steps[i - 2].env.EXPECTED_TAG).toContain('needs.admit.outputs.tag');
   expect(steps[i - 1].run).toContain('verify-publish-tree.mjs');
 });
+
+it('pins Ubuntu system tools and restricts their child PATH', () => {
+  for (const [script, tool] of [
+    ['publication-candidate', 'git'],
+    ['security-triage', 'gh']
+  ]) {
+    const helper = readFileSync('scripts/ci/' + script + '.mjs', 'utf8');
+    expect(helper).toContain("execFileSync('/usr/bin/" + tool + "'");
+    expect(helper).toContain("PATH: '/usr/bin:/bin'");
+  }
+});

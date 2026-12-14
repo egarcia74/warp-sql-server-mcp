@@ -36,7 +36,11 @@ export async function publicationCandidate({
 }
 
 function resolveTag(ref) {
-  const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+  const git = (...args) =>
+    execFileSync('/usr/bin/git', args, {
+      encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', GIT_TERMINAL_PROMPT: '0' }
+    }).trim();
   const refs = new Map(
     git('ls-remote', '--refs', 'origin', 'refs/heads/main', ref)
       .split('\n')

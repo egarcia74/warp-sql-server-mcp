@@ -1,8 +1,13 @@
-/** Local link checks. The separately pinned docs workflow has its own configuration. */
+/**
+ * Only run in a trusted worktree. Markdown authors and HTTP redirects choose
+ * network destinations, including hosts reachable from the developer machine.
+ * The separately pinned docs workflow has its own configuration.
+ */
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { URL, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import MarkdownIt from 'markdown-it';
 import { parseFragment } from 'parse5';
 
@@ -69,15 +74,20 @@ function duration(value) {
   return Math.min(60000, Number(match[1]) * (match[2] === 's' ? 1000 : 1));
 }
 
+// These are the only profiles supported by the local CI configuration. Never
+// copy a header value from disk into a request, even after a redirect.
+const githubHeaders = { 'User-Agent': 'warp-sql-server-mcp-link-checker' };
+const apiHeaders = { ...githubHeaders, Accept: 'application/vnd.github+json' };
+const profiles = [
+  { urls: ['https://api.github.com'], headers: apiHeaders },
+  { urls: ['https://github.com'], headers: githubHeaders }
+];
+
 function headersFor(url, config) {
-  const result = {};
-  for (const { urls, headers } of config.httpHeaders ?? []) {
-    if (!urls.some(prefix => new URL(prefix).origin === url.origin)) continue;
-    for (const name of ['Accept', 'User-Agent']) {
-      if (headers[name]) result[name] = headers[name];
-    }
-  }
-  return result;
+  if (!config.httpHeaders) return {};
+  if (url.origin === 'https://api.github.com') return apiHeaders;
+  if (url.origin === 'https://github.com') return githubHeaders;
+  return {};
 }
 
 function retryDelay(value, config) {
@@ -145,20 +155,55 @@ function checkLocal(file, link, anchors) {
   confined(fs.realpathSync(resolved));
 }
 
+// The checked-in file uses legacy pattern syntax. Treat those exact strings
+// as identifiers, never as executable regular expressions or replacement text.
+const prefixes = new Map([
+  ['^http://localhost', 'http://localhost'],
+  ['^https://localhost', 'https://localhost'],
+  ['^file://', 'file://'],
+  ['^mailto:', 'mailto:'],
+  ['^#.*', '#']
+]);
+
+function readConfig(args) {
+  if (args.length === 0) return { ignore: [] };
+  if (args.length !== 2 || args[0] !== '--config' || args[1] !== '.markdown-link-check.json') {
+    throw new Error(
+      'Usage: node scripts/docs/check-links.mjs [--config .markdown-link-check.json]'
+    );
+  }
+  if (!fs.lstatSync('.markdown-link-check.json').isFile()) {
+    throw new Error('Link configuration must be a regular file');
+  }
+  const config = JSON.parse(fs.readFileSync('.markdown-link-check.json', 'utf8'));
+  if (!isDeepStrictEqual(config.httpHeaders, profiles)) throw new Error('Unsupported httpHeaders');
+  if (
+    !isDeepStrictEqual(config.replacementPatterns, [
+      { pattern: '^/docs/', replacement: '{{BASEURL}}/docs/' }
+    ])
+  ) {
+    throw new Error('Unsupported replacementPatterns');
+  }
+  if (!Array.isArray(config.ignorePatterns)) throw new Error('Expected ignorePatterns list');
+  const ignore = config.ignorePatterns.map(rule => {
+    if (!prefixes.has(rule?.pattern) || Object.keys(rule).length !== 1)
+      throw new Error('Unsupported ignorePatterns');
+    return prefixes.get(rule.pattern);
+  });
+  return { ...config, ignore, rootDocs: true };
+}
+
 async function main(args) {
-  const config = args[0] === '--config' ? JSON.parse(fs.readFileSync(args[1], 'utf8')) : {};
+  const config = readConfig(args);
   const remote = new Map();
   let count = 0;
   for (const file of documents('.')) {
     const { anchors, links } = parseDocument(file);
     for (const original of links) {
-      if (config.ignorePatterns?.some(({ pattern }) => new RegExp(pattern).test(original)))
-        continue;
+      if (config.ignore.some(prefix => original.startsWith(prefix))) continue;
       count++;
-      let link = original;
-      for (const { pattern, replacement } of config.replacementPatterns ?? []) {
-        link = link.replace(new RegExp(pattern), replacement.replace('{{BASEURL}}', process.cwd()));
-      }
+      const link =
+        config.rootDocs && original.startsWith('/docs/') ? process.cwd() + original : original;
       if (/^https?:/i.test(link)) {
         if (!remote.has(link)) remote.set(link, []);
         remote.get(link).push(file);

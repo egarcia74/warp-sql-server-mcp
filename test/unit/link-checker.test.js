@@ -10,10 +10,24 @@ const pkg = createRequire(import.meta.url)('../../package.json');
 const config = createRequire(import.meta.url)('../../.markdown-link-check.json');
 let root;
 
-function run(script) {
+function prepare(fixture = {}) {
+  const result = spawnSync(
+    process.execPath,
+    [path.resolve('test/unit/fixtures/link-check-fixture.mjs')],
+    {
+      cwd: root,
+      input: JSON.stringify({ config, ...fixture }),
+      encoding: 'utf8',
+      timeout: 10000
+    }
+  );
+  expect(result.status, result.stderr).toBe(0);
+}
+
+function run(script, ...extra) {
   const [cmd, entry, ...args] = pkg.scripts[script].split(' ');
   expect(cmd).toBe('node');
-  return spawnSync(process.execPath, [path.resolve(entry), ...args], {
+  return spawnSync(process.execPath, [path.resolve(entry), ...args, ...extra], {
     cwd: root,
     encoding: 'utf8',
     timeout: 10000
@@ -23,12 +37,6 @@ function run(script) {
 describe('Markdown link commands', () => {
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'link-check-'));
-    fs.mkdirSync(path.join(root, 'docs'));
-    fs.mkdirSync(path.join(root, 'node_modules'));
-    fs.writeFileSync(path.join(root, 'node_modules', 'ignore.md'), '[dependency](missing)');
-    fs.writeFileSync(path.join(root, 'image 1.png'), '');
-    fs.writeFileSync(path.join(root, 'README.md'), '# Documentation');
-    fs.writeFileSync(path.join(root, '.markdown-link-check.json'), JSON.stringify(config));
   });
 
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -36,24 +44,21 @@ describe('Markdown link commands', () => {
   test.each(['links:check', 'links:check:ci'])(
     '%s resolves nested references, images and fragments, skipping code',
     script => {
-      const file = path.join(root, 'docs', 'nested.md');
-      fs.writeFileSync(
-        file,
-        [
-          '# Section',
-          '[jump](#section) [reference][ref] ![image](../image%201.png)',
-          '',
-          '[ref]: ../README.md#documentation',
-          '',
-          '`[code](missing)`',
-          '~~~',
-          '[example](nope)',
-          '~~~'
-        ].join('\n')
-      );
+      const nested = [
+        '# Section',
+        '[jump](#section) [reference][ref] ![image](../image%201.png)',
+        '',
+        '[ref]: ../README.md#documentation',
+        '',
+        '`[code](missing)`',
+        '~~~',
+        '[example](nope)',
+        '~~~'
+      ].join('\n');
+      prepare({ readme: '# Documentation', nested });
       const ok = run(script);
       expect(ok.status, ok.stderr).toBe(0);
-      fs.appendFileSync(file, '\n![missing](absent.png)\n[broken][bad]\n\n[bad]: absent.md');
+      prepare({ nested: nested + '\n![missing](absent.png)\n[broken][bad]\n\n[bad]: absent.md' });
       const broken = run(script);
       expect(broken.status).toBe(1);
       expect(broken.stderr).toContain('absent.png');
@@ -65,10 +70,8 @@ describe('Markdown link commands', () => {
   test.each(['links:check', 'links:check:ci'])(
     '%s validates inline and block HTML without parsing comments or code',
     script => {
-      const file = path.join(root, 'README.md');
-      fs.writeFileSync(
-        file,
-        [
+      prepare({
+        readme: [
           'Inline <a href="lost.md">here</a> <img src="lost.png">',
           '',
           '<div>',
@@ -78,7 +81,7 @@ describe('Markdown link commands', () => {
           '<!-- <a href="hidden.md">comment</a> -->',
           '`<img src="example.png">`'
         ].join('\n')
-      );
+      });
       const result = run(script);
       expect(result.status).toBe(1);
       for (const missing of ['lost.md', 'lost.png', 'lost-block.md', 'lost-block.png'])
@@ -88,10 +91,8 @@ describe('Markdown link commands', () => {
   );
 
   test('uses rendered heading text and HTML id/name targets for local jumps', () => {
-    const file = path.join(root, 'README.md');
-    fs.writeFileSync(
-      file,
-      [
+    prepare({
+      readme: [
         '# [Guide](README.md)',
         '# **Guide**',
         '<a name="legacy"></a>',
@@ -99,25 +100,66 @@ describe('Markdown link commands', () => {
         '',
         '[jump](#guide) [duplicate](#guide-1) [named](#legacy) [id](#custom)'
       ].join('\n')
-    );
+    });
     const result = run('links:check');
     expect(result.status, result.stderr).toBe(0);
   });
 
   test('local validates same-page anchors while CI uses ignores and /docs/ replacement', () => {
-    fs.writeFileSync(path.join(root, 'docs', 'nested.md'), '[broken](#nope)');
+    prepare({ nested: '[broken](#nope)' });
     expect(run('links:check').status).toBe(1);
-    fs.appendFileSync(
-      path.join(root, 'docs', 'nested.md'),
-      ' [root](/docs/nested.md) [ignored](http://localhost:1) [mail](mailto:dev@example.org)'
-    );
+    prepare({
+      nested:
+        '[broken](#nope) [root](/docs/nested.md) [ignored](http://localhost:1) [mail](mailto:dev@example.org)'
+    });
     const ci = run('links:check:ci');
     expect(ci.status, ci.stderr).toBe(0);
   });
 
+  test.each([
+    ['--config'],
+    ['--config', 'other.json'],
+    ['--config', '.markdown-link-check.json', 'extra'],
+    ['--unknown']
+  ])('rejects unsupported arguments %s %s', (...args) => {
+    prepare();
+    const result = run('links:check', ...args);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Usage:');
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'rejects symlinked configuration before reading it',
+    () => {
+      prepare({ symlinkConfig: true });
+      const result = run('links:check:ci');
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('regular file');
+    }
+  );
+
+  test.each([
+    ['httpHeaders', { urls: ['https://github.com'], headers: { 'User-Agent': 'from-file' } }],
+    [
+      'httpHeaders',
+      {
+        urls: ['https://api.github.com'],
+        headers: { ...config.httpHeaders[0].headers, Authorization: 'private' }
+      }
+    ],
+    ['httpHeaders', { urls: ['https://example.org'], headers: config.httpHeaders[1].headers }],
+    ['ignorePatterns', { pattern: '^(a+)+$' }],
+    ['replacementPatterns', { pattern: '^/docs/', replacement: '../' }],
+    ['replacementPatterns', { pattern: '^.*', replacement: '{{BASEURL}}/docs/' }]
+  ])('rejects unsupported trailing %s rules even with no Markdown', (name, unsupported) => {
+    prepare({ config: { ...config, [name]: [...config[name], unsupported] } });
+    const result = run('links:check:ci');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(name);
+  });
+
   test('rejects paths outside the repository, including symlink escapes', () => {
-    fs.symlinkSync(os.tmpdir(), path.join(root, 'outside'), 'junction');
-    fs.writeFileSync(path.join(root, 'README.md'), '[parent](../) [symlink](outside)');
+    prepare({ outside: true, readme: '[parent](../) [symlink](outside)' });
     const result = run('links:check:ci');
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('../');
@@ -138,6 +180,19 @@ describe('HTTP link checks', () => {
     expect(request.mock.calls[1][1].headers).toEqual({});
     expect(request.mock.calls[2][1].method).toBe('GET');
     expect(request.mock.calls[0][1].signal).toBeInstanceOf(globalThis.AbortSignal);
+  });
+  test('uses fixed profiles only on exact GitHub origins', async () => {
+    const request = vi.fn().mockResolvedValue(response(200));
+    await checkRemote('https://api.github.com/path', config, request);
+    await checkRemote('https://github.com/path', config, request);
+    await checkRemote('http://github.com/path', config, request);
+    await checkRemote('https://github.com:8042/', config, request);
+    expect(request.mock.calls.map(([, opts]) => opts.headers)).toEqual([
+      { 'User-Agent': 'warp-sql-server-mcp-link-checker', Accept: 'application/vnd.github+json' },
+      { 'User-Agent': 'warp-sql-server-mcp-link-checker' },
+      {},
+      {}
+    ]);
   });
   test('retries a bounded number of times on rate limiting', async () => {
     const request = vi.fn().mockResolvedValue(response(429, { 'Retry-After': '0' }));

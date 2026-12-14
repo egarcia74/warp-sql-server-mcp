@@ -146,3 +146,12 @@ describe('Security workflow trust boundaries', () => {
     expect(snapshot.steps.at(-1).run).toContain('exit 1');
   });
 });
+
+it('rejects a reminder before invoking gh without an explicit token', () => {
+  vi.stubEnv('GH_TOKEN', '   ');
+  try {
+    expect(() => trackAlerts('monitoring', '1')).toThrow('Missing workflow token');
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

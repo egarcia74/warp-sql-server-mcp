@@ -7,7 +7,10 @@ const severities = new Set(['low', 'medium', 'moderate', 'high', 'critical']);
 
 function gh(args) {
   // Never stream response data or CLI diagnostics into a public workflow log.
-  return execFileSync('gh', args, {
+  const { GH_TOKEN, HOME } = process.env;
+  if (!GH_TOKEN?.trim()) throw new Error('Missing workflow token');
+  return execFileSync('/usr/bin/gh', args, {
+    env: { PATH: '/usr/bin:/bin', HOME, GH_TOKEN, GH_REPO: 'egarcia74/warp-sql-server-mcp' },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 120_000,
