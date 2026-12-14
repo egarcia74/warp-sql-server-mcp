@@ -20,9 +20,6 @@ jobs:
   bundle-analysis:
     name: Bundle Size Analysis
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write # "Comment PR with analysis" posts the report as a PR comment
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -136,6 +133,7 @@ jobs:
           rm -f memory-analysis.tmp
 
       - name: Performance benchmarks
+        id: bundle-report
         run: |
           echo "### ⚡ Performance Benchmarks" >> bundle-report.md
           echo "" >> bundle-report.md
@@ -178,25 +176,9 @@ jobs:
           path: bundle-report.md
           retention-days: 30
 
-      - name: Comment PR with analysis
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
-        with:
-          script: |
-            const fs = require('fs');
-            
-            try {
-              const report = fs.readFileSync('bundle-report.md', 'utf8');
-              
-              await github.rest.issues.createComment({
-                issue_number: context.issue.number,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                body: report
-              });
-            } catch (error) {
-              console.error('Error posting bundle analysis:', error);
-            }
+      - name: Publish bundle report in job summary
+        if: "!cancelled() && steps.bundle-report.outcome == 'success'"
+        run: cat bundle-report.md >> "$GITHUB_STEP_SUMMARY"
 
   dependency-analysis:
     name: Dependency Vulnerability Check
@@ -277,9 +259,6 @@ jobs:
     name: Performance Regression Detection
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
-    permissions:
-      contents: read
-      pull-requests: write # "Comment PR with regression analysis" posts the report as a PR comment
     steps:
       - name: Checkout PR
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -352,24 +331,8 @@ jobs:
             echo "- ✅ No dependency changes" >> regression-report.md
           fi
 
-      - name: Comment PR with regression analysis
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
-        with:
-          script: |
-            const fs = require('fs');
-            
-            try {
-              const report = fs.readFileSync('regression-report.md', 'utf8');
-              
-              await github.rest.issues.createComment({
-                issue_number: context.issue.number,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                body: report
-              });
-            } catch (error) {
-              console.error('Error posting regression analysis:', error);
-            }
+      - name: Publish regression report in job summary
+        run: cat regression-report.md >> "$GITHUB_STEP_SUMMARY"
 
   summary:
     name: Performance Summary

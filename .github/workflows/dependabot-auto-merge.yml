@@ -252,7 +252,7 @@ jobs:
             exit 0
           fi
 
-          gh pr comment "$PR_NUMBER" --body "🔍 **Manual Review Required**
+          body="🔍 **Manual Review Required**
 
           Auto-merge was declined because this update is ${REASON}.
 
@@ -264,3 +264,30 @@ jobs:
           - [ ] Run the full test suite with the new versions
 
           ⏸️ **Auto-merge disabled** - merge manually after review."
+
+          # The workflow groups classifications by PR. Cancellation cannot retract
+          # an in-flight API request, so routine deduplication is best effort.
+          # GitHub lists issue comments in ascending ID order. Include emergency
+          # notices so a later successful hold can explicitly supersede a warning.
+          # A failed lookup (even after partial output) must never silence a notice.
+          set -o pipefail
+          if gh api "repos/$GH_REPO/issues/$PR_NUMBER/comments?per_page=100" --paginate --slurp |
+            jq -es --arg expected "$body" '
+              def manual_notice:
+                .user.login == "github-actions[bot]" and
+                (.body | startswith("🔍 **Manual Review Required**") or
+                  startswith("**Manual Review Required - and auto-merge may still be active**"));
+              select(length == 1) | .[0]
+              | select(type == "array" and length > 0 and all(.[]; type == "array"))
+              | add
+              | select(all(.[];
+                  type == "object" and has("user") and
+                  (.user == null or
+                    ((.user.login | type) == "string" and .user.login != "" and
+                    (.user.login != "github-actions[bot]" or (.body | type) == "string")))))
+              | map(select(manual_notice)) | last.body == $expected
+            ' > /dev/null
+          then
+            exit 0
+          fi
+          gh pr comment "$PR_NUMBER" --body "$body"
