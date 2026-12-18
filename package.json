@@ -124,7 +124,7 @@
     "@inquirer/prompts": "7.10.1",
     "@modelcontextprotocol/sdk": "^1.17.5",
     "dotenv": "^18.0.4",
-    "mssql": "^11.0.1",
+    "mssql": "^12.8.9",
     "winston": "^3.11.0"
   },
   "devDependencies": {
