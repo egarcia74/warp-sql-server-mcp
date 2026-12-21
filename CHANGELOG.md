@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-21
+
+### Security
+
+- Updated the SQL Server driver to `mssql` 12.8.9 and `tedious` 20.6.0 to address a security
+  advisory in `tedious`. See #1721.
+- Updated the development dependency tree to patched versions of `minimatch` and `basic-ftp`.
+  See #1674.
+
+### Changed
+
+- Strengthened CI evidence checks for releases and serialized npm publication. See #1703 and #1720.
+
 ## [2.2.0] - 2026-11-19
 
 ### Added
@@ -1600,7 +1613,8 @@ This release represents a significant architectural evolution with enterprise-gr
   - Improved navigation for new users
   - Better documentation discoverability
 
-[Unreleased]: https://github.com/egarcia74/warp-sql-server-mcp/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/egarcia74/warp-sql-server-mcp/compare/v2.2.1...HEAD
+[2.2.1]: https://github.com/egarcia74/warp-sql-server-mcp/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/egarcia74/warp-sql-server-mcp/compare/v2.1.2...v2.2.0
 [2.1.2]: https://github.com/egarcia74/warp-sql-server-mcp/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/egarcia74/warp-sql-server-mcp/compare/v2.0.1...v2.1.1
