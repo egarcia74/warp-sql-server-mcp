@@ -139,7 +139,7 @@
     "eslint": "^10.0.0",
     "eslint-config-prettier": "^10.1.8",
     "ignore": "7.0.18",
-    "markdown-it": "15.1.0",
+    "markdown-it": "15.1.1",
     "markdownlint": "0.42.2",
     "markdownlint-cli": "0.50.1",
     "parse5": "8.1.1",
