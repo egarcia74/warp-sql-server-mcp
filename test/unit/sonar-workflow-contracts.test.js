@@ -7,6 +7,7 @@ import { decideScan, isDirectScanEligible } from '../../scripts/ci/sonar-scan-gu
 
 const sha = 'a'.repeat(40);
 const newerSha = 'b'.repeat(40);
+const scannerPin = 'SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079';
 
 function properties(path) {
   return Object.fromEntries(
@@ -81,13 +82,22 @@ describe('trusted Sonar scanner workflow contract', () => {
     const freshness = coverage.steps.find(step => step.name === 'Check Sonar scan freshness');
     expect(coverage.env ?? {}).not.toHaveProperty('SONAR_TOKEN');
     expect(scan.env).toHaveProperty('SONAR_TOKEN');
-    expect(scan.uses).toBe(
-      'SonarSource/sonarqube-scan-action@e805d875275f728fac1885b413934be6d7c63f65'
-    );
+    expect(scan.uses).toBe(scannerPin);
     expect(scan.if).toContain("vars.SONAR_CI_ENABLED == 'true'");
     expect(scan.if).toContain("steps.sonar_freshness.outputs.scan == 'true'");
     expect(freshness.if).toContain("vars.SONAR_CI_ENABLED == 'true'");
     expect(freshness.env).not.toHaveProperty('SONAR_TOKEN');
+  });
+
+  it.each([
+    ['sonar-main-catch-up.yml', 'Submit main catch-up analysis'],
+    ['sonar-pr-followup.yml', 'Submit isolated Sonar PR analysis']
+  ])('pins %s to the reviewed scanner version', (name, stepName) => {
+    const workflow = parseYaml(
+      readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8')
+    );
+    const scan = workflow.jobs.scan.steps.find(step => step.name === stepName);
+    expect(scan.uses).toBe(scannerPin);
   });
 
   it('checks out the exact PR head with full history and no retained credential', () => {
