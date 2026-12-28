@@ -150,6 +150,34 @@ function credentialedRun(item, overrides = {}) {
   });
 }
 
+describe('documentation spell-check workflow contract', () => {
+  it.each(['push', 'pull_request'])('runs on %s for workflow and dictionary changes', event => {
+    expect(workflow.on[event].branches).toEqual(['main']);
+    expect(workflow.on[event].paths).toEqual(
+      expect.arrayContaining(['.github/workflows/docs.yml', 'cspell.json', '.github/cspell.json'])
+    );
+  });
+
+  it('preserves both dictionary configurations in order with the pinned v10 action', () => {
+    const spell = workflow.jobs['spell-check'].steps.find(
+      candidate => candidate.name === 'Run spell check'
+    );
+    expect(spell.uses).toBe(
+      'streetsidesoftware/cspell-action@8b9cb07fd664a567beafb195df6be8dd0e0aa510'
+    );
+    expect(spell.with).toMatchObject({
+      files: '**/*.md',
+      inline: 'error',
+      incremental_files_only: false,
+      strict: false,
+      verbose: true
+    });
+    expect(spell.with.config.trim().split('\n')).toEqual(['cspell.json', '.github/cspell.json']);
+    const source = readFileSync('.github/workflows/docs.yml', 'utf8');
+    expect(source).toContain(spell.uses + ' # v10.0.0');
+  });
+});
+
 describe('documentation writer trust boundary', () => {
   it('documents PAT-required changes and PAT-free no-diff runs', () => {
     const guide = readFileSync('docs/operations/RELEASE-TOKEN-SETUP.md', 'utf8');
