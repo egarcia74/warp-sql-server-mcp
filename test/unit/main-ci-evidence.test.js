@@ -52,6 +52,32 @@ function jobs(id, noop = false) {
   ];
 }
 
+function admissionFailure(id, expanded = false) {
+  const list = jobs(id, true);
+  list[0] = {
+    ...list[0],
+    conclusion: 'failure',
+    steps: [
+      ['Set up job', 'success', 1],
+      ['Require canonical main before recovery checkout', 'success', 2],
+      ['Checkout recovery policy', 'success', 3],
+      ['Check main CI evidence', 'failure', 4],
+      ['Run full CI', 'skipped', 5],
+      ['No CI required', 'skipped', 6],
+      ['Post Checkout recovery policy', 'success', 12],
+      ['Complete job', 'success', 13]
+    ].map(([name, conclusion, number]) => ({ name, conclusion, number, status: 'completed' }))
+  };
+  if (expanded) return list;
+  return list
+    .filter(job => job.name !== 'Tests (24)')
+    .map(job => (job.name === 'Tests (22)' ? { ...job, name: 'Tests' } : job));
+}
+
+function failedSchedule(id) {
+  return run(id, { event: 'schedule', conclusion: 'failure' });
+}
+
 function api(runs = [], byId = {}, tip = sha) {
   return vi.fn(async path => {
     if (path === '/git/ref/heads/main') return { object: { sha: tip } };
@@ -213,6 +239,109 @@ describe('exact main evidence', () => {
         }
       })
     ).toBe(true);
+  });
+});
+
+describe('scheduled admission-only failure recovery', () => {
+  it('runs fresh full CI after a stable admission failure chain, never authorizes release', async () => {
+    const runs = [failedSchedule(4), run(3, { event: 'schedule' }), failedSchedule(2), run(1)];
+    const history = { 4: admissionFailure(4), 3: jobs(3, true), 2: admissionFailure(2, true) };
+    expect(await decide('recover', env, api(runs, history))).toBe(true);
+    await expect(decide('require', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+    await expect(decide('wait', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+  });
+
+  it('never masks a previous failed or incomplete substantive run', async () => {
+    const runs = [failedSchedule(4), failedSchedule(3), run(2, { conclusion: 'failure' }), run(1)];
+    const history = { 4: admissionFailure(4), 3: admissionFailure(3) };
+    await expect(decide('recover', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+    runs[2] = run(2);
+    history[2] = jobs(2).slice(0, -1);
+    await expect(decide('recover', env, api(runs, history))).rejects.toThrow(
+      /Missing or unsuccessful/
+    );
+    runs[2] = run(2, { conclusion: 'cancelled' });
+    await expect(decide('recover', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+  });
+
+  it('skips an older pending run and runs full for genuinely exhausted stable history', async () => {
+    const history = { 2: admissionFailure(2) };
+    expect(
+      await decide(
+        'recover',
+        env,
+        api([failedSchedule(2), run(1, { status: 'in_progress', conclusion: null })], history)
+      )
+    ).toBe(false);
+    expect(await decide('recover', env, api([failedSchedule(2)], history))).toBe(true);
+  });
+
+  it('rejects malformed admission-only evidence and unknown or incomplete work jobs', async () => {
+    const good = admissionFailure(2);
+    const [admission, ...work] = good;
+    const step = admission.steps[3];
+    for (const bad of [
+      [{ ...admission, steps: admission.steps.filter(s => s !== step) }, ...work],
+      [{ ...admission, steps: [...admission.steps, step] }, ...work],
+      [
+        {
+          ...admission,
+          steps: admission.steps.map(s => (s === step ? { ...s, conclusion: 'cancelled' } : s))
+        },
+        ...work
+      ],
+      [
+        {
+          ...admission,
+          steps: admission.steps.map(s => (s === step ? { ...s, status: 'in_progress' } : s))
+        },
+        ...work
+      ],
+      [...good, work[0]],
+      [...good, { ...work[0], name: 'Tests (22)' }],
+      [...good, { ...work[0], name: 'Unknown' }],
+      good.slice(0, -1),
+      [admission, { ...work[0], conclusion: 'failure' }, ...work.slice(1)],
+      [admission, { ...work[0], run_attempt: 1 }, ...work.slice(1)]
+    ]) {
+      await expect(
+        decide('recover', env, api([failedSchedule(2), run(1)], { 2: bad }))
+      ).rejects.toThrow();
+    }
+    await expect(
+      decide('recover', env, api([run(2, { conclusion: 'failure' }), run(1)], { 2: good }))
+    ).rejects.toThrow();
+  });
+
+  it('rejects a changed history or attempt and a moved tip before fresh recovery', async () => {
+    for (const changed of [
+      [run(3), failedSchedule(2), run(1)],
+      [run(2, { event: 'schedule', conclusion: 'failure', run_attempt: 3 }), run(1)]
+    ]) {
+      const runs = [failedSchedule(2), run(1)];
+      const get = api(runs, { 2: admissionFailure(2) });
+      await expect(
+        decide('recover', env, async path => {
+          if (path.includes('/runs/1/')) runs.splice(0, runs.length, ...changed);
+          return get(path);
+        })
+      ).rejects.toThrow(/changed/);
+    }
+    const runs = [failedSchedule(2)];
+    const get = api(runs, { 2: admissionFailure(2) });
+    await expect(
+      decide('recover', env, async path => {
+        if (path.includes('/jobs?')) runs.push(run(1));
+        return get(path);
+      })
+    ).rejects.toThrow(/changed/);
+    let tips = 0;
+    await expect(
+      decide('recover', env, async path => {
+        if (path.startsWith('/git/') && ++tips === 2) return { object: { sha: 'b'.repeat(40) } };
+        return api([failedSchedule(2), run(1)], { 2: admissionFailure(2) })(path);
+      })
+    ).rejects.toThrow(/Main has moved/);
   });
 });
 
