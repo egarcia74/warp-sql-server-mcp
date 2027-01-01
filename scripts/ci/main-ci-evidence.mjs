@@ -119,12 +119,12 @@ function isAdmissionOnlyFailure(jobs) {
   if (
     !Array.isArray(steps) ||
     steps.length !== expectedSteps.length ||
-    !expectedSteps.every(
-      ([name, conclusion], index) =>
-        steps[index]?.name === name &&
-        steps[index].conclusion === conclusion &&
-        steps[index].status === 'completed'
-    )
+    // Iterate our fixed expected shape, not a caller-controlled index or a
+    // possibly sparse input array. A missing/null step fails the comparison.
+    !expectedSteps.every(([name, conclusion], index) => {
+      const step = steps.at(index);
+      return step?.name === name && step.conclusion === conclusion && step.status === 'completed';
+    })
   )
     return false;
   const work = jobs.filter(job => job !== admission[0]);
@@ -159,6 +159,8 @@ async function latest(get, sha, self, recoverAdmission = false) {
   const path = '/actions/workflows/' + workflowId + '/runs?branch=main&head_sha=' + sha;
   const seen = [];
   let failedAdmission = false;
+  let unsafeNoOp = false;
+  let recoveryAnchor = false;
   for await (const run of pages(get, path, 'workflow_runs')) {
     seen.push(fingerprint(run));
     if (run.id === self || run.event === 'pull_request') continue;
@@ -178,6 +180,26 @@ async function latest(get, sha, self, recoverAdmission = false) {
       run.conclusion === null
     )
       return 'pending';
+    // Older completed runs have been superseded by the decisive full success.
+    // Still check every remaining canonical run for a pending rerun.
+    if (recoveryAnchor) {
+      check(
+        run.status === 'completed' &&
+          [
+            'success',
+            'failure',
+            'cancelled',
+            'skipped',
+            'neutral',
+            'timed_out',
+            'action_required',
+            'startup_failure',
+            'stale'
+          ].includes(run.conclusion),
+        'Unexpected older CI state'
+      );
+      continue;
+    }
     const admissionFailure =
       recoverAdmission &&
       run.event === 'schedule' &&
@@ -201,20 +223,33 @@ async function latest(get, sha, self, recoverAdmission = false) {
       jobs.push(job);
     }
     if (admissionFailure) {
-      check(isAdmissionOnlyFailure(jobs), unsuccessful);
+      // Current attempt evidence cannot establish whether an earlier attempt
+      // ran (and failed) substantive validation.
+      check(run.run_attempt === 1 && !unsafeNoOp && isAdmissionOnlyFailure(jobs), unsuccessful);
       failedAdmission = true;
       continue;
     }
-    if (!isNoOp(run, jobs)) {
-      if (failedAdmission) check(jobs.length === requiredJobs.length + 1, 'Unexpected CI jobs');
-      await verifyUnchanged(get, path, seen);
-      return failedAdmission ? 'recovery-needed' : 'passed';
+    if (isNoOp(run, jobs)) {
+      if (recoverAdmission && run.run_attempt !== 1) {
+        check(!failedAdmission, unsuccessful);
+        unsafeNoOp = true;
+      }
+      continue;
     }
+    if (failedAdmission) {
+      check(jobs.length === requiredJobs.length + 1, 'Unexpected CI jobs');
+      recoveryAnchor = true;
+      continue;
+    }
+    await verifyUnchanged(get, path, seen);
+    return 'passed';
   }
   if (failedAdmission) {
     await verifyUnchanged(get, path, seen, true);
     return 'recovery-needed';
   }
+  // Skipped rerun attempts do not prove that substantive CI never ran.
+  check(!unsafeNoOp, 'Latest CI run unsuccessful. Dispatch a new full CI run.');
   return 'missing';
 }
 
