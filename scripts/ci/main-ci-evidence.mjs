@@ -250,6 +250,7 @@ async function latest(get, sha, self, recoverAdmission = false) {
   }
   // Skipped rerun attempts do not prove that substantive CI never ran.
   check(!unsafeNoOp, 'Latest CI run unsuccessful. Dispatch a new full CI run.');
+  if (recoverAdmission) await verifyUnchanged(get, path, seen, true);
   return 'missing';
 }
 

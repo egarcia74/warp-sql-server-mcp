@@ -135,6 +135,112 @@ describe('exact main evidence', () => {
     }
   );
 
+  it.each([
+    { initial: [], next: [run(1, { status: 'in_progress', conclusion: null })] },
+    { initial: [], next: [run(1, { conclusion: 'failure' })] },
+    { initial: [run(1000)], next: [run(1001, { conclusion: 'failure' }), run(1000)] },
+    { initial: [run(1000)], next: [run(1000, { run_attempt: 3 })] }
+  ])(
+    'rejects an exhausted missing history when the second scan changes it %#',
+    async ({ initial, next }) => {
+      const runs = [...initial];
+      let reads = 0;
+      const get = api(runs);
+      await expect(
+        decide('recover', env, async path => {
+          if (path.includes('/actions/workflows/') && ++reads === 2) {
+            runs.splice(0, runs.length, ...next);
+          }
+          return get(path);
+        })
+      ).rejects.toThrow(/CI history changed/);
+    }
+  );
+
+  it('rechecks stable missing empty, self-only and first-attempt no-op histories', async () => {
+    const noop = run(2, { event: 'schedule', run_attempt: 1 });
+    for (const runs of [[], [run(1000)], [run(1000), noop]]) {
+      const get = api(runs, { 2: jobs(2, true, 1) });
+      expect(await decide('recover', env, get)).toBe(true);
+      expect(get.mock.calls.filter(([path]) => path.includes('/actions/workflows/'))).toHaveLength(
+        2
+      );
+    }
+  });
+
+  it.each([
+    [[run(2, { event: 'schedule', run_attempt: 2 })]],
+    [[]],
+    [
+      [
+        run(3, { status: 'in_progress', conclusion: null }),
+        run(2, { event: 'schedule', run_attempt: 1 })
+      ]
+    ]
+  ])('rejects changed, removed or prepended no-op history %#', async next => {
+    const runs = [run(2, { event: 'schedule', run_attempt: 1 })];
+    let reads = 0;
+    const get = api(runs, { 2: jobs(2, true, 1) });
+    await expect(
+      decide('recover', env, async path => {
+        if (path.includes('/actions/workflows/') && ++reads === 2) {
+          runs.splice(0, runs.length, ...next);
+        }
+        return get(path);
+      })
+    ).rejects.toThrow(/CI history changed/);
+  });
+
+  it('compares the complete second page of missing history including late appended runs', async () => {
+    const runs = Array.from({ length: 101 }, (_, i) =>
+      run(102 - i, { event: 'schedule', run_attempt: 1 })
+    );
+    const history = Object.fromEntries(runs.map(r => [r.id, jobs(r.id, true, 1)]));
+    expect(await decide('recover', env, api(runs, history))).toBe(true);
+    let readFirstPages = 0;
+    const get = api(runs, history);
+    await expect(
+      decide('recover', env, async path => {
+        if (
+          path.includes('/actions/workflows/') &&
+          new URL(path, 'https://example.org').searchParams.get('page') === '1' &&
+          ++readFirstPages === 2
+        ) {
+          runs.push(run(1, { conclusion: 'failure' }));
+        }
+        return get(path);
+      })
+    ).rejects.toThrow(/CI history changed/);
+  });
+
+  it('does not add missing-history scans to require, wait or manual dispatch', async () => {
+    const required = api();
+    await expect(decide('require', env, required)).rejects.toThrow(/missing/);
+    expect(
+      required.mock.calls.filter(([path]) => path.includes('/actions/workflows/'))
+    ).toHaveLength(1);
+    const waited = api();
+    let time = 0;
+    await expect(
+      decide('wait', env, waited, {
+        now: () => time,
+        sleep: async () => {
+          time = 1800000;
+        }
+      })
+    ).rejects.toThrow(/timed out/);
+    expect(waited.mock.calls.filter(([path]) => path.includes('/actions/workflows/'))).toHaveLength(
+      1
+    );
+    const manual = api();
+    expect(
+      await decide('recover', { ...env, GITHUB_EVENT_NAME: 'workflow_dispatch' }, manual)
+    ).toBe(true);
+    expect(manual.mock.calls.filter(([path]) => path.includes('/actions/workflows/'))).toHaveLength(
+      0
+    );
+  });
+
   it('paginates through proved scheduled no-ops to find the latest full run', async () => {
     const runs = Array.from({ length: 100 }, (_, i) => run(101 - i, { event: 'schedule' }));
     const history = Object.fromEntries(runs.map(r => [r.id, jobs(r.id, true)]));
