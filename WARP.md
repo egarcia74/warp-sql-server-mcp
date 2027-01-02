@@ -1811,7 +1811,14 @@ gh run watch <run-id>
 
 CI checks for missing validation of the latest main commit every 30 minutes. This can skip
 intermediate commits. A scheduled run marked `No CI required` is never release evidence.
-To retry a failed run or validate a new tip immediately, run `gh workflow run ci.yml --ref main`.
+A scheduled admission failure before any substantive validation starts may be retried automatically.
+The recovery check requires exact failed-admission and skipped-job evidence, then looks back
+through verified first-attempt scheduled no-ops and admission-only failures; reruns of skipped
+validation cannot establish safe recovery. It runs fresh full validation only if the earlier full CI
+succeeded or complete history proves none exists, and rechecks the exact tip and complete history.
+Pending validation, including an older run being rerun, is not duplicated. Substantive failures, incomplete or ambiguous
+evidence require manual recovery; admission failures are never release or publish evidence.
+To retry a failed substantive run or validate a new tip immediately, run `gh workflow run ci.yml --ref main`.
 Wait for a complete successful attempt including both test jobs, integration and the installed
 CLI on Node 22.12.0. A partial rerun cannot authorize release. The release workflow checks
 the latest substantive run on the exact dispatch commit before granting release permissions

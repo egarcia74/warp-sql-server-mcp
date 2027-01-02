@@ -34,11 +34,11 @@ function run(id, extra = {}) {
   };
 }
 
-function jobs(id, noop = false) {
+function jobs(id, noop = false, attempt = 2) {
   const base = {
     run_id: id,
     head_sha: sha,
-    run_attempt: 2,
+    run_attempt: attempt,
     status: 'completed',
     conclusion: 'success'
   };
@@ -52,6 +52,32 @@ function jobs(id, noop = false) {
   ];
 }
 
+function admissionFailure(id, expanded = false, attempt = 1) {
+  const list = jobs(id, true, attempt);
+  list[0] = {
+    ...list[0],
+    conclusion: 'failure',
+    steps: [
+      ['Set up job', 'success', 1],
+      ['Require canonical main before recovery checkout', 'success', 2],
+      ['Checkout recovery policy', 'success', 3],
+      ['Check main CI evidence', 'failure', 4],
+      ['Run full CI', 'skipped', 5],
+      ['No CI required', 'skipped', 6],
+      ['Post Checkout recovery policy', 'success', 12],
+      ['Complete job', 'success', 13]
+    ].map(([name, conclusion, number]) => ({ name, conclusion, number, status: 'completed' }))
+  };
+  if (expanded) return list;
+  return list
+    .filter(job => job.name !== 'Tests (24)')
+    .map(job => (job.name === 'Tests (22)' ? { ...job, name: 'Tests' } : job));
+}
+
+function failedSchedule(id, attempt = 1) {
+  return run(id, { event: 'schedule', conclusion: 'failure', run_attempt: attempt });
+}
+
 function api(runs = [], byId = {}, tip = sha) {
   return vi.fn(async path => {
     if (path === '/git/ref/heads/main') return { object: { sha: tip } };
@@ -62,9 +88,12 @@ function api(runs = [], byId = {}, tip = sha) {
       expect(url.searchParams.get('branch')).toBe('main');
       return { total_count: runs.length, workflow_runs: runs.slice((page - 1) * 100, page * 100) };
     }
-    const id = Number(url.pathname.match(/^\/actions\/runs\/(\d+)\/attempts\/2\/jobs$/)?.[1]);
+    const match = url.pathname.match(/^\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs$/);
+    const id = Number(match?.[1]);
+    const attempt = Number(match?.[2]);
     expect(id).toBeGreaterThan(0);
-    const list = byId[id] ?? jobs(id);
+    expect(attempt).toBeGreaterThan(0);
+    const list = byId[id] ?? jobs(id, false, attempt);
     return { total_count: list.length, jobs: list.slice((page - 1) * 100, page * 100) };
   });
 }
@@ -84,6 +113,132 @@ describe('exact main evidence', () => {
         api([run(2, { conclusion: 'failure' })])
       )
     ).toBe(true);
+  });
+
+  it.each([[[]], [[run(1000)]]])(
+    'rechecks the exact main tip after scanning missing CI history %j',
+    async runs => {
+      const get = api(runs);
+      let currentTip = sha;
+      await expect(
+        decide('recover', env, async path => {
+          if (path === '/git/ref/heads/main') return { object: { sha: currentTip } };
+          if (path.includes('/actions/workflows/')) currentTip = 'b'.repeat(40);
+          return get(path);
+        })
+      ).rejects.toThrow(/Main has moved/);
+      const stableGet = api(runs);
+      expect(await decide('recover', env, stableGet)).toBe(true);
+      expect(stableGet.mock.calls.filter(([path]) => path === '/git/ref/heads/main')).toHaveLength(
+        2
+      );
+    }
+  );
+
+  it.each([
+    { initial: [], next: [run(1, { status: 'in_progress', conclusion: null })] },
+    { initial: [], next: [run(1, { conclusion: 'failure' })] },
+    { initial: [run(1000)], next: [run(1001, { conclusion: 'failure' }), run(1000)] },
+    { initial: [run(1000)], next: [run(1000, { run_attempt: 3 })] }
+  ])(
+    'rejects an exhausted missing history when the second scan changes it %#',
+    async ({ initial, next }) => {
+      const runs = [...initial];
+      let reads = 0;
+      const get = api(runs);
+      await expect(
+        decide('recover', env, async path => {
+          if (path.includes('/actions/workflows/') && ++reads === 2) {
+            runs.splice(0, runs.length, ...next);
+          }
+          return get(path);
+        })
+      ).rejects.toThrow(/CI history changed/);
+    }
+  );
+
+  it('rechecks stable missing empty, self-only and first-attempt no-op histories', async () => {
+    const noop = run(2, { event: 'schedule', run_attempt: 1 });
+    for (const runs of [[], [run(1000)], [run(1000), noop]]) {
+      const get = api(runs, { 2: jobs(2, true, 1) });
+      expect(await decide('recover', env, get)).toBe(true);
+      expect(get.mock.calls.filter(([path]) => path.includes('/actions/workflows/'))).toHaveLength(
+        2
+      );
+    }
+  });
+
+  it.each([
+    [[run(2, { event: 'schedule', run_attempt: 2 })]],
+    [[]],
+    [
+      [
+        run(3, { status: 'in_progress', conclusion: null }),
+        run(2, { event: 'schedule', run_attempt: 1 })
+      ]
+    ]
+  ])('rejects changed, removed or prepended no-op history %#', async next => {
+    const runs = [run(2, { event: 'schedule', run_attempt: 1 })];
+    let reads = 0;
+    const get = api(runs, { 2: jobs(2, true, 1) });
+    await expect(
+      decide('recover', env, async path => {
+        if (path.includes('/actions/workflows/') && ++reads === 2) {
+          runs.splice(0, runs.length, ...next);
+        }
+        return get(path);
+      })
+    ).rejects.toThrow(/CI history changed/);
+  });
+
+  it('compares the complete second page of missing history including late appended runs', async () => {
+    const runs = Array.from({ length: 101 }, (_, i) =>
+      run(102 - i, { event: 'schedule', run_attempt: 1 })
+    );
+    const history = Object.fromEntries(runs.map(r => [r.id, jobs(r.id, true, 1)]));
+    expect(await decide('recover', env, api(runs, history))).toBe(true);
+    let readFirstPages = 0;
+    const get = api(runs, history);
+    await expect(
+      decide('recover', env, async path => {
+        if (
+          path.includes('/actions/workflows/') &&
+          new URL(path, 'https://example.org').searchParams.get('page') === '1' &&
+          ++readFirstPages === 2
+        ) {
+          runs.push(run(1, { conclusion: 'failure' }));
+        }
+        return get(path);
+      })
+    ).rejects.toThrow(/CI history changed/);
+  });
+
+  it('does not add missing-history scans to require, wait or manual dispatch', async () => {
+    const required = api();
+    await expect(decide('require', env, required)).rejects.toThrow(/missing/);
+    expect(
+      required.mock.calls.filter(([path]) => path.includes('/actions/workflows/'))
+    ).toHaveLength(1);
+    const waited = api();
+    let time = 0;
+    await expect(
+      decide('wait', env, waited, {
+        now: () => time,
+        sleep: async () => {
+          time = 1800000;
+        }
+      })
+    ).rejects.toThrow(/timed out/);
+    expect(waited.mock.calls.filter(([path]) => path.includes('/actions/workflows/'))).toHaveLength(
+      1
+    );
+    const manual = api();
+    expect(
+      await decide('recover', { ...env, GITHUB_EVENT_NAME: 'workflow_dispatch' }, manual)
+    ).toBe(true);
+    expect(manual.mock.calls.filter(([path]) => path.includes('/actions/workflows/'))).toHaveLength(
+      0
+    );
   });
 
   it('paginates through proved scheduled no-ops to find the latest full run', async () => {
@@ -213,6 +368,193 @@ describe('exact main evidence', () => {
         }
       })
     ).toBe(true);
+  });
+});
+
+describe('scheduled admission-only failure recovery', () => {
+  it('runs fresh full CI after a stable admission failure chain, never authorizes release', async () => {
+    const runs = [
+      failedSchedule(4),
+      run(3, { event: 'schedule', run_attempt: 1 }),
+      failedSchedule(2),
+      run(1)
+    ];
+    const history = { 4: admissionFailure(4), 3: jobs(3, true, 1), 2: admissionFailure(2, true) };
+    expect(await decide('recover', env, api(runs, history))).toBe(true);
+    await expect(decide('require', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+    await expect(decide('wait', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+  });
+
+  it('never masks a previous failed or incomplete substantive run', async () => {
+    const runs = [failedSchedule(4), failedSchedule(3), run(2, { conclusion: 'failure' }), run(1)];
+    const history = { 4: admissionFailure(4), 3: admissionFailure(3) };
+    await expect(decide('recover', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+    runs[2] = run(2);
+    history[2] = jobs(2).slice(0, -1);
+    await expect(decide('recover', env, api(runs, history))).rejects.toThrow(
+      /Missing or unsuccessful/
+    );
+    runs[2] = run(2, { conclusion: 'cancelled' });
+    await expect(decide('recover', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+  });
+
+  it('skips an older pending run and runs full for genuinely exhausted stable history', async () => {
+    const history = { 2: admissionFailure(2) };
+    expect(
+      await decide(
+        'recover',
+        env,
+        api([failedSchedule(2), run(1, { status: 'in_progress', conclusion: null })], history)
+      )
+    ).toBe(false);
+    expect(await decide('recover', env, api([failedSchedule(2)], history))).toBe(true);
+  });
+
+  it('rejects malformed admission-only evidence and unknown or incomplete work jobs', async () => {
+    const good = admissionFailure(2);
+    const [admission, ...work] = good;
+    const step = admission.steps[3];
+    const expanded = admissionFailure(2, true);
+    for (const bad of [
+      [{ ...admission, steps: admission.steps.filter(s => s !== step) }, ...work],
+      [{ ...admission, steps: [...admission.steps, step] }, ...work],
+      [
+        {
+          ...admission,
+          steps: admission.steps.map(s => (s === step ? { ...s, conclusion: 'cancelled' } : s))
+        },
+        ...work
+      ],
+      [
+        {
+          ...admission,
+          steps: admission.steps.map(s => (s === step ? { ...s, status: 'in_progress' } : s))
+        },
+        ...work
+      ],
+      [...good, work.find(job => job.name === 'Tests')],
+      [...expanded, expanded.find(job => job.name === 'Tests (22)')],
+      [...good, { ...work[0], name: 'Tests (22)' }],
+      [{ ...admission, steps: admission.steps.map(s => (s === step ? null : s)) }, ...work],
+      [{ ...admission, steps: [...admission.steps].reverse() }, ...work],
+      [...good, { ...work[0], name: 'Unknown' }],
+      good.slice(0, -1),
+      [admission, { ...work[0], conclusion: 'failure' }, ...work.slice(1)],
+      [admission, { ...work[0], run_attempt: 2 }, ...work.slice(1)]
+    ]) {
+      await expect(
+        decide('recover', env, api([failedSchedule(2), run(1)], { 2: bad }))
+      ).rejects.toThrow();
+    }
+    await expect(
+      decide('recover', env, api([run(2, { conclusion: 'failure' }), run(1)], { 2: good }))
+    ).rejects.toThrow();
+  });
+
+  it('does not trust skipped work from a rerun with unverified prior attempt evidence', async () => {
+    await expect(
+      decide(
+        'recover',
+        env,
+        api([failedSchedule(2, 2), run(1)], { 2: admissionFailure(2, false, 2) })
+      )
+    ).rejects.toThrow(/unsuccessful/);
+    const rerunNoop = id => run(id, { event: 'schedule', run_attempt: 2 });
+    for (const [runs, history] of [
+      [[rerunNoop(3), failedSchedule(2), run(1)], { 3: jobs(3, true), 2: admissionFailure(2) }],
+      [[failedSchedule(3), rerunNoop(2), run(1)], { 3: admissionFailure(3), 2: jobs(2, true) }]
+    ]) {
+      await expect(decide('recover', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+    }
+    // Release/ordinary recovery compatibility: no new admission recovery is being attempted.
+    expect(await decide('recover', env, api([rerunNoop(2), run(1)], { 2: jobs(2, true) }))).toBe(
+      false
+    );
+    expect(await decide('require', env, api([rerunNoop(2), run(1)], { 2: jobs(2, true) }))).toBe(
+      true
+    );
+  });
+
+  it('does not treat exhausted rerun no-op history as safely missing validation', async () => {
+    const rerunNoop = id => run(id, { event: 'schedule' });
+    const firstNoop = run(2, { event: 'schedule', run_attempt: 1 });
+    for (const [runs, history] of [
+      [[rerunNoop(2)], { 2: jobs(2, true) }],
+      [[rerunNoop(3), firstNoop], { 3: jobs(3, true), 2: jobs(2, true, 1) }]
+    ]) {
+      await expect(decide('recover', env, api(runs, history))).rejects.toThrow(/unsuccessful/);
+    }
+    expect(await decide('recover', env, api([firstNoop], { 2: jobs(2, true, 1) }))).toBe(true);
+  });
+
+  it('scans beyond a decisive full success for an older pending rerun', async () => {
+    const history = { 3: admissionFailure(3) };
+    const older = run(1, { status: 'in_progress', conclusion: null, run_attempt: 3 });
+    expect(await decide('recover', env, api([failedSchedule(3), run(2), older], history))).toBe(
+      false
+    );
+    expect(await decide('recover', env, api([failedSchedule(3), run(2), run(1)], history))).toBe(
+      true
+    );
+    const malformed = { ...older, head_branch: 'OTHER' };
+    await expect(
+      decide('recover', env, api([failedSchedule(3), run(2), malformed], history))
+    ).rejects.toThrow(/identity/);
+  });
+
+  it('detects an older rerun that starts during full-history verification', async () => {
+    const history = { 3: admissionFailure(3) };
+    const runs = [failedSchedule(3), run(2), run(1)];
+    let reads = 0;
+    const get = api(runs, history);
+    await expect(
+      decide('recover', env, async path => {
+        if (path.includes('/actions/workflows/') && ++reads === 2) {
+          runs[2] = run(1, { status: 'in_progress', conclusion: null, run_attempt: 3 });
+        }
+        return get(path);
+      })
+    ).rejects.toThrow(/changed/);
+  });
+
+  it('checks later pages for older pending reruns after a decisive full success', async () => {
+    const runs = [
+      failedSchedule(103),
+      ...Array.from({ length: 101 }, (_, i) => run(102 - i)),
+      run(1, { status: 'in_progress', conclusion: null, run_attempt: 3 })
+    ];
+    expect(await decide('recover', env, api(runs, { 103: admissionFailure(103) }))).toBe(false);
+  });
+
+  it('rejects a changed history or attempt and a moved tip before fresh recovery', async () => {
+    for (const changed of [
+      [run(3), failedSchedule(2), run(1)],
+      [run(2, { event: 'schedule', conclusion: 'failure', run_attempt: 3 }), run(1)]
+    ]) {
+      const runs = [failedSchedule(2), run(1)];
+      const get = api(runs, { 2: admissionFailure(2) });
+      await expect(
+        decide('recover', env, async path => {
+          if (path.includes('/runs/1/')) runs.splice(0, runs.length, ...changed);
+          return get(path);
+        })
+      ).rejects.toThrow(/changed/);
+    }
+    const runs = [failedSchedule(2)];
+    const get = api(runs, { 2: admissionFailure(2) });
+    await expect(
+      decide('recover', env, async path => {
+        if (path.includes('/jobs?')) runs.push(run(1));
+        return get(path);
+      })
+    ).rejects.toThrow(/changed/);
+    let tips = 0;
+    await expect(
+      decide('recover', env, async path => {
+        if (path.startsWith('/git/') && ++tips === 2) return { object: { sha: 'b'.repeat(40) } };
+        return api([failedSchedule(2), run(1)], { 2: admissionFailure(2) })(path);
+      })
+    ).rejects.toThrow(/Main has moved/);
   });
 });
 

@@ -99,6 +99,45 @@ function isNoOp(run, jobs) {
   return false;
 }
 
+// A failed admission did not exercise any substantive validation. Only accept
+// the exact scheduled failure shape, not cancellation, failed checkout, a
+// partial run or a substantive failure hidden behind an admission failure.
+function isAdmissionOnlyFailure(jobs) {
+  const admission = jobs.filter(job => job.name === 'CI admission');
+  if (admission.length !== 1 || admission[0].conclusion !== 'failure') return false;
+  const expectedSteps = [
+    ['Set up job', 'success'],
+    ['Require canonical main before recovery checkout', 'success'],
+    ['Checkout recovery policy', 'success'],
+    ['Check main CI evidence', 'failure'],
+    ['Run full CI', 'skipped'],
+    ['No CI required', 'skipped'],
+    ['Post Checkout recovery policy', 'success'],
+    ['Complete job', 'success']
+  ];
+  const steps = admission[0].steps;
+  if (
+    !Array.isArray(steps) ||
+    steps.length !== expectedSteps.length ||
+    // Iterate our fixed expected shape, not a caller-controlled index or a
+    // possibly sparse input array. A missing/null step fails the comparison.
+    !expectedSteps.every(([name, conclusion], index) => {
+      const step = steps.at(index);
+      return step?.name === name && step.conclusion === conclusion && step.status === 'completed';
+    })
+  )
+    return false;
+  const work = jobs.filter(job => job !== admission[0]);
+  const expected = work.some(job => job.name === 'Tests')
+    ? [...requiredJobs.filter(name => !name.startsWith('Tests (')), 'Tests']
+    : requiredJobs;
+  return (
+    work.length === expected.length &&
+    work.every(job => job.conclusion === 'skipped') &&
+    expected.every(name => work.filter(job => job.name === name).length === 1)
+  );
+}
+
 // A later run may have started or an attempt restarted while scanning jobs,
 // particularly after several days of scheduled no-ops. Re-read through the
 // selected run before allowing a release.
@@ -106,18 +145,22 @@ function fingerprint(run) {
   return [run.id, run.run_attempt, run.status, run.conclusion].join('/');
 }
 
-async function verifyUnchanged(get, path, seen) {
+async function verifyUnchanged(get, path, seen, complete = false) {
   let i = 0;
   for await (const run of pages(get, path, 'workflow_runs')) {
     check(fingerprint(run) === seen[i++], 'CI history changed during verification');
-    if (i === seen.length) return;
+    if (!complete && i === seen.length) return;
   }
+  if (complete && i === seen.length) return;
   throw new Error('CI history changed during verification');
 }
 
-async function latest(get, sha, self) {
+async function latest(get, sha, self, recoverAdmission = false) {
   const path = '/actions/workflows/' + workflowId + '/runs?branch=main&head_sha=' + sha;
   const seen = [];
+  let failedAdmission = false;
+  let unsafeNoOp = false;
+  let recoveryAnchor = false;
   for await (const run of pages(get, path, 'workflow_runs')) {
     seen.push(fingerprint(run));
     if (run.id === self || run.event === 'pull_request') continue;
@@ -137,9 +180,35 @@ async function latest(get, sha, self) {
       run.conclusion === null
     )
       return 'pending';
+    // Older completed runs have been superseded by the decisive full success.
+    // Still check every remaining canonical run for a pending rerun.
+    if (recoveryAnchor) {
+      check(
+        run.status === 'completed' &&
+          [
+            'success',
+            'failure',
+            'cancelled',
+            'skipped',
+            'neutral',
+            'timed_out',
+            'action_required',
+            'startup_failure',
+            'stale'
+          ].includes(run.conclusion),
+        'Unexpected older CI state'
+      );
+      continue;
+    }
+    const admissionFailure =
+      recoverAdmission &&
+      run.event === 'schedule' &&
+      run.status === 'completed' &&
+      run.conclusion === 'failure';
+    const unsuccessful = 'Latest CI run unsuccessful. Dispatch a new full CI run.';
     check(
-      run.status === 'completed' && run.conclusion === 'success',
-      'Latest CI run unsuccessful. Dispatch a new full CI run.'
+      admissionFailure || (run.status === 'completed' && run.conclusion === 'success'),
+      unsuccessful
     );
     const jobs = [];
     const jobPath = '/actions/runs/' + run.id + '/attempts/' + run.run_attempt + '/jobs';
@@ -153,11 +222,35 @@ async function latest(get, sha, self) {
       );
       jobs.push(job);
     }
-    if (!isNoOp(run, jobs)) {
-      await verifyUnchanged(get, path, seen);
-      return 'passed';
+    if (admissionFailure) {
+      // Current attempt evidence cannot establish whether an earlier attempt
+      // ran (and failed) substantive validation.
+      check(run.run_attempt === 1 && !unsafeNoOp && isAdmissionOnlyFailure(jobs), unsuccessful);
+      failedAdmission = true;
+      continue;
     }
+    if (isNoOp(run, jobs)) {
+      if (recoverAdmission && run.run_attempt !== 1) {
+        check(!failedAdmission, unsuccessful);
+        unsafeNoOp = true;
+      }
+      continue;
+    }
+    if (failedAdmission) {
+      check(jobs.length === requiredJobs.length + 1, 'Unexpected CI jobs');
+      recoveryAnchor = true;
+      continue;
+    }
+    await verifyUnchanged(get, path, seen);
+    return 'passed';
   }
+  if (failedAdmission) {
+    await verifyUnchanged(get, path, seen, true);
+    return 'recovery-needed';
+  }
+  // Skipped rerun attempts do not prove that substantive CI never ran.
+  check(!unsafeNoOp, 'Latest CI run unsuccessful. Dispatch a new full CI run.');
+  if (recoverAdmission) await verifyUnchanged(get, path, seen, true);
   return 'missing';
 }
 
@@ -180,8 +273,19 @@ export async function decide(mode, env, get, { now = Date.now, sleep = delay } =
   while (now() < deadline) {
     await verifyTip(get, sha);
     if (mode === 'recover' && env.GITHUB_EVENT_NAME === 'workflow_dispatch') return true;
-    const state = await latest(get, sha, Number(env.GITHUB_RUN_ID));
-    if (mode === 'recover') return state === 'missing';
+    const state = await latest(
+      get,
+      sha,
+      Number(env.GITHUB_RUN_ID),
+      mode === 'recover' && env.GITHUB_EVENT_NAME === 'schedule'
+    );
+    if (mode === 'recover') {
+      if (state === 'recovery-needed' || state === 'missing') {
+        await verifyTip(get, sha);
+        return true;
+      }
+      return false;
+    }
     if (state === 'passed') {
       await verifyTip(get, sha);
       check(mode !== 'wait' || now() < deadline, 'CI wait timed out');
