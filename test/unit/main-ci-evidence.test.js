@@ -115,6 +115,26 @@ describe('exact main evidence', () => {
     ).toBe(true);
   });
 
+  it.each([[[]], [[run(1000)]]])(
+    'rechecks the exact main tip after scanning missing CI history %j',
+    async runs => {
+      const get = api(runs);
+      let currentTip = sha;
+      await expect(
+        decide('recover', env, async path => {
+          if (path === '/git/ref/heads/main') return { object: { sha: currentTip } };
+          if (path.includes('/actions/workflows/')) currentTip = 'b'.repeat(40);
+          return get(path);
+        })
+      ).rejects.toThrow(/Main has moved/);
+      const stableGet = api(runs);
+      expect(await decide('recover', env, stableGet)).toBe(true);
+      expect(stableGet.mock.calls.filter(([path]) => path === '/git/ref/heads/main')).toHaveLength(
+        2
+      );
+    }
+  );
+
   it('paginates through proved scheduled no-ops to find the latest full run', async () => {
     const runs = Array.from({ length: 100 }, (_, i) => run(101 - i, { event: 'schedule' }));
     const history = Object.fromEntries(runs.map(r => [r.id, jobs(r.id, true)]));

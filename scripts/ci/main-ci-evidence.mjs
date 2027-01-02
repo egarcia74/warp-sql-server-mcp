@@ -279,11 +279,11 @@ export async function decide(mode, env, get, { now = Date.now, sleep = delay } =
       mode === 'recover' && env.GITHUB_EVENT_NAME === 'schedule'
     );
     if (mode === 'recover') {
-      if (state === 'recovery-needed') {
+      if (state === 'recovery-needed' || state === 'missing') {
         await verifyTip(get, sha);
         return true;
       }
-      return state === 'missing';
+      return false;
     }
     if (state === 'passed') {
       await verifyTip(get, sha);
